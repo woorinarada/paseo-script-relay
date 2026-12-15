@@ -1,0 +1,5 @@
+{
+  "id": "script-relay-provider",
+  "name": "Script Relay Provider",
+  "requirements": { "paseo": ">=0.21.3 <0.22.0" }
+}

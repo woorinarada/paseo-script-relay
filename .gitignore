@@ -1,0 +1,14 @@
+**/node_modules/
+**/provider-state/
+**/relay-state/
+**/config.local.json
+**/server/location.json
+**/*.backup-*
+**/*.registration-backup-*
+**/*.tmp-*
+**/.lock
+dist/
+*.zip
+*.log
+.env
+.env.*

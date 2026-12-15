@@ -1,0 +1,10 @@
+{
+  "powershell": "",
+  "scriptPath": "",
+  "relayConfigPath": "",
+  "destinationThreadId": "",
+  "mode": "Preview",
+  "allowSend": false,
+  "timeoutMs": 75000,
+  "maxMessageCharacters": 1500
+}

@@ -1,0 +1,17 @@
+{
+  "name": "script-relay-provider",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --experimental-strip-types tests/provider.test.ts"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.21.3",
+    "@types/node": "20.19.43",
+    "typescript": "5.9.3",
+    "zod": "4.6.7"
+  },
+  "license": "MIT"
+}

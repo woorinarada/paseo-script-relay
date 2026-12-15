@@ -1,0 +1,8 @@
+{
+  "codexHome": "",
+  "codexExecutable": "codex.exe",
+  "stateDirectory": "./relay-state",
+  "allowSend": false,
+  "resume": true,
+  "resumeTransport": "desktop_uri"
+}
