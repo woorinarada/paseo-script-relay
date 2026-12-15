@@ -1,3 +1,5 @@
+> Development: breaking v1 protocol/config update; see [manual reset](MANUAL-UPDATE.md). The v0.1.0 Release ZIP uses the previous format.
+
 # Paseo Script Relay
 
 [한국어 안내](README.ko.md) · [CHAT-RELAY setup](CHAT-RELAY-SETUP.md) · [Validation](VALIDATION.md)
@@ -112,17 +114,13 @@ ChatGPT name/thread ID at task assignment time. Do not search for a replacement
 if a configured target is invalid. See [sender protocol](script-relay-provider/SENDER-GUIDE.md).
 Start in Preview; approve a synthetic Send test and the matching CHAT scope before live use.
 
-The helper's configuration is `notify-relay/relay.config.example.json` (retained
-filename for compatibility). It becomes local installation data and must not be
-committed after setup. Provider settings are `script-relay-provider/config.local.json`.
-The installer manages `server/location.example.json` as a compiled path pointer;
-leave its published template blank and rerun setup after moving the bundle.
-
-**Important for Git clones:** the installer writes local values into these tracked
-example files. Keep populated copies private. Before committing or pushing, review
-`git status` and `git diff --cached`; do not stage populated example files, local
-settings or delivery records. Prefer installing from an extracted release ZIP
-outside a source checkout when you intend to contribute changes.
+Settings are generated at installation time from immutable example JSON files.
+Only `script-relay-provider/config.local.json`, `notify-relay/relay.config.local.json`
+and `script-relay-provider/server/location.local.json` receive actual paths/IDs.
+All `*.local.json` files and backups are ignored by Git and excluded from builds.
+Existing local settings are preserved; examples are never modified. Run setup
+before loading the plugin. Development scripts create only a blank ignored
+pointer if absent, without overwriting an installed pointer.
 
 ## Delivery states and limits
 
@@ -146,15 +144,13 @@ The wake URI `codex://threads/wake/<UUID>` was verified on the Desktop version
 above. It is an observed installed-version entry point, not a promised stable
 public API. Recheck after Desktop updates. No server or replacement thread is created.
 
-Messages must start with `[작업 통보 / RELAY]`. Keep the Korean protocol header
-and field labels exactly as shown in the [sender guide](script-relay-provider/SENDER-GUIDE.md),
-even when the work title and summary are in English. Unicode code points in the whole
-received message, including metadata, are counted. No truncation or rewriting.
-Ordinary messages are ignored, oversized notifications rejected, and individual
-errors finish normally so later messages can run. No automatic resend, polling,
-exactly-once guarantee or final-receipt service is installed. Queue batching by
-Paseo, multi-sender bursts, logout/service/locked-screen startup and live migration
-reconnection remain limitations. Use sequential sending until batching is verified.
+Messages use **[RELAY v1]** and the seven English keys in [PROTOCOL.md](PROTOCOL.md).
+No legacy aliases, title or summary. Author payloads below 500 Unicode code points;
+the entire received string including metadata must be below 1500 by default.
+No truncation, conversion or rewriting. Source IDs locate the original work agent;
+CHAT checks target_thread against its locally approved destination metadata.
+Individual failures do not poison subsequent messages. Uncertain sends are never
+retried automatically. Queue batching and merged histories remain unsupported.
 
 ## Development and security
 

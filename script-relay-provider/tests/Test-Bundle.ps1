@@ -21,7 +21,8 @@ $unpacked=Join-Path $root '한글 release with spaces'
 Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
 $providerPath=Join-Path $unpacked 'script-relay-provider\config.local.json'
 $helperPath=Join-Path $unpacked 'notify-relay\relay.config.example.json'
-$provider=Get-Content -Raw -LiteralPath $providerPath | ConvertFrom-Json
+if(Get-ChildItem -LiteralPath $unpacked -Recurse -Filter '*.local.json'){throw 'Local settings leaked into ZIP'}
+$provider=Get-Content -Raw -LiteralPath (Join-Path $unpacked 'script-relay-provider\config.example.json') | ConvertFrom-Json
 $helper=Get-Content -Raw -LiteralPath $helperPath | ConvertFrom-Json
 if($provider.destinationThreadId -or $provider.scriptPath -or $helper.codexHome -or $provider.allowSend -or $helper.allowSend) {throw 'Machine configuration leaked into release'}
 $daemon=Join-Path $root 'daemon'
@@ -40,7 +41,7 @@ throw 'Unexpected operation'
 $entry=Join-Path $unpacked 'Install-ScriptRelay.ps1'
 & $entry -DestinationThreadId '11111111-1111-1111-1111-111111111111' -Mode Preview -MaxMessageCharacters 1800 -NonInteractive -PaseoCliPath $mock
 $provider=Get-Content -Raw -LiteralPath $providerPath | ConvertFrom-Json
-$pointer=Get-Content -Raw -LiteralPath (Join-Path $unpacked 'script-relay-provider\server\location.example.json') | ConvertFrom-Json
+$pointer=Get-Content -Raw -LiteralPath (Join-Path $unpacked 'script-relay-provider\server\location.local.json') | ConvertFrom-Json
 if($provider.maxMessageCharacters -ne 1800 -or $pointer.configPath -ne $providerPath -or $provider.scriptPath -ne (Join-Path $unpacked 'notify-relay\scripts\Invoke-NotifyRelay.ps1')) {throw 'Extracted root entry failed'}
 if((Get-Content -LiteralPath (Join-Path $root 'calls.txt')) | Where-Object {$_ -match '\|(reload|remove|enable)\|'}) {throw 'Unexpected live lifecycle operation'}
 Write-Host "PASS: sanitized ZIP, complete root entry, Korean/space extraction, no node_modules dependency, relocated configs, mock install only. $root"

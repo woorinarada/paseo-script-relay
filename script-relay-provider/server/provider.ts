@@ -5,11 +5,12 @@ import { createRunner, readConfig, DEFAULT_MESSAGE_LIMIT, type Runner } from './
 import { dirname, join } from 'node:path';
 import { SessionStore, persistenceFor, type StoredSession } from './session-store.ts';
 import type { ProviderTimelineItem } from '@getpaseo/plugin/server/provider';
-import location from './location.example.json' with { type: 'json' };
+import { validateNotification } from './protocol.ts';
+import location from './location.local.json' with { type: 'json' };
 
 const supported = ['prompt.message','session.persistence','session.archive','session.unarchive'] as const;
 const modes = [{id:'script', label:'Local script (no model)', permissionTier:'dangerous' as const, isUnattended:true}];
-const relayHeader = /^\[작업 통보 \/ RELAY\](?:\r?\n|$)/;
+
 interface Session { config: ProviderSessionConfig; jobs: Map<string, AbortController>; record?:StoredSession; storageFault?:string }
 
 export function createScriptProvider(
@@ -117,8 +118,9 @@ export function createScriptProvider(
                 await report({outcome:'rejected',reason:'message_too_long',characterCount,limitExclusive,queue:'not_attempted'});
                 return;
               }
-              if (!relayHeader.test(text)) {
-                await report({outcome:'ignored',reason:'missing_or_invalid_header',characterCount,queue:'not_attempted'});
+              const validation=validateNotification(text,config?.maxPayloadCharacters ?? 500);
+              if (!validation.valid) {
+                await report({outcome:validation.reason==='missing_or_invalid_header'?'ignored':'rejected',reason:validation.reason,characterCount,queue:'not_attempted'});
                 return;
               }
               const result=await effectiveRunner(text,controller.signal,s.config.env);

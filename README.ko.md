@@ -1,3 +1,8 @@
+> 개발 변경: `[RELAY v1]`로 일괄 전환합니다. 이전 한글 헤더는 지원하지 않습니다.
+> 본문 500자 미만, 메타데이터 포함 전체 1500자 미만. 요약·작업명·목적지 이름은 보내지 않습니다.
+> 설치기는 예시를 변경하지 않고 Git에서 제외된 `*.local.json` 세 파일만 생성·갱신합니다.
+> 기존 v0.1.0 Release ZIP과 규격이 다릅니다. [수동 재설정](MANUAL-UPDATE.md)과 [새 규격](PROTOCOL.md)을 따르세요.
+
 # Paseo Script Relay
 
 [English README](README.md) · [CHAT 구성](CHAT-RELAY-SETUP.md) · [검증 범위](VALIDATION.md)

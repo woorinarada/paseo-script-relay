@@ -1,3 +1,11 @@
+# Current development validation
+
+The breaking v1/local-settings update passed type checking, three focused Node
+tests, helper Preview/Simulate checks and PowerShell syntax checks. Full install,
+migration, live queue and final ChatGPT checks were NOT run for this update.
+The sections below describe the earlier baseline, not proof of this new build.
+See MANUAL-UPDATE.md for the user-run verification plan.
+
 # Validation and publication scope
 
 ## Reused functional evidence

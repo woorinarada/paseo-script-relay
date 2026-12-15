@@ -1,3 +1,7 @@
+> Development update: use [PROTOCOL.md](PROTOCOL.md) and [MANUAL-UPDATE.md](MANUAL-UPDATE.md).
+> Notification bodies identify destinations by target_thread only; exact names
+> remain in approved local CHAT configuration. No legacy format support.
+
 # Configure a CHAT-RELAY session
 
 ## Create and inspect

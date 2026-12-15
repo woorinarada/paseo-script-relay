@@ -15,11 +15,12 @@ foreach($dir in @($old,$new)){Copy-Item -LiteralPath (Join-Path $dir 'config.exa
 foreach($dir in @($oldHelper,$newHelper)) {
     [IO.Directory]::CreateDirectory((Join-Path $dir 'scripts'))|Out-Null
     Copy-Item -LiteralPath (Join-Path (Split-Path $source) 'notify-relay\scripts\Invoke-NotifyRelay.ps1') -Destination (Join-Path $dir 'scripts')
-    @{codexHome=$root;codexExecutable='codex.exe';stateDirectory='./relay-state';allowSend=$true;resume=$true;resumeTransport='desktop_uri'}|ConvertTo-Json|Set-Content (Join-Path $dir 'relay.config.example.json')
+    @{codexHome=$root;codexExecutable='codex.exe';stateDirectory='./relay-state';allowSend=$true;resume=$true;resumeTransport='desktop_uri'}|ConvertTo-Json|Set-Content (Join-Path $dir 'relay.config.local.json')
 }
+foreach($dir in @($oldHelper,$newHelper)){Copy-Item -LiteralPath (Join-Path $dir 'relay.config.local.json') -Destination (Join-Path $dir 'relay.config.example.json')}
 $cfg=Get-Content -Raw (Join-Path $old 'config.local.json')|ConvertFrom-Json
 $cfg.scriptPath=Join-Path $oldHelper 'scripts\Invoke-NotifyRelay.ps1'
-$cfg.relayConfigPath=Join-Path $oldHelper 'relay.config.example.json'
+$cfg.relayConfigPath=Join-Path $oldHelper 'relay.config.local.json'
 $cfg|ConvertTo-Json|Set-Content (Join-Path $old 'config.local.json')
 foreach($dir in @((Join-Path $old 'provider-state'),(Join-Path $oldHelper 'relay-state'))) {
     [IO.Directory]::CreateDirectory($dir)|Out-Null

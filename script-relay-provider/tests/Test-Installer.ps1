@@ -53,19 +53,20 @@ foreach($file in @('paseo-plugin.json','index.server.ts','config.example.json'))
 Copy-Item -LiteralPath (Join-Path $bundlePlugin 'config.example.json') -Destination (Join-Path $bundlePlugin 'config.local.json')
 $helperSource=Join-Path (Split-Path $source) 'notify-relay'
 Copy-Item -LiteralPath (Join-Path $helperSource 'scripts\Invoke-NotifyRelay.ps1') -Destination (Join-Path $bundleHelper 'scripts')
-@{codexHome=$root;codexExecutable='codex.exe';stateDirectory='./keep-ledger';allowSend=$false;resume=$true} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $bundleHelper 'relay.config.example.json')
+@{codexHome=$root;codexExecutable='codex.exe';stateDirectory='./keep-ledger';allowSend=$false;resume=$true} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $bundleHelper 'relay.config.local.json')
+Copy-Item -LiteralPath (Join-Path $bundleHelper 'relay.config.local.json') -Destination (Join-Path $bundleHelper 'relay.config.example.json')
 $before=[IO.File]::ReadAllText((Join-Path $bundlePlugin 'config.local.json'))
 & $installer -PluginDirectory $bundlePlugin -BundleRoot $bundle -PaseoCliPath $mock -DestinationThreadId $first -Mode Send -MaxMessageCharacters 2400 -NonInteractive -CheckOnly
 if ([IO.File]::ReadAllText((Join-Path $bundlePlugin 'config.local.json')) -cne $before) {throw 'CheckOnly changed provider config'}
-if (Test-Path -LiteralPath (Join-Path $bundlePlugin 'server\location.example.json')) {throw 'CheckOnly created runtime pointer'}
+if (Test-Path -LiteralPath (Join-Path $bundlePlugin 'server\location.local.json')) {throw 'CheckOnly created runtime pointer'}
 & $installer -PluginDirectory $bundlePlugin -BundleRoot $bundle -PaseoCliPath $mock -DestinationThreadId $first -Mode Send -MaxMessageCharacters 2400 -NonInteractive
 $provider=Get-Content -Raw -LiteralPath (Join-Path $bundlePlugin 'config.local.json') | ConvertFrom-Json
-$helper=Get-Content -Raw -LiteralPath (Join-Path $bundleHelper 'relay.config.example.json') | ConvertFrom-Json
-$pointer=Get-Content -Raw -LiteralPath (Join-Path $bundlePlugin 'server\location.example.json') | ConvertFrom-Json
+$helper=Get-Content -Raw -LiteralPath (Join-Path $bundleHelper 'relay.config.local.json') | ConvertFrom-Json
+$pointer=Get-Content -Raw -LiteralPath (Join-Path $bundlePlugin 'server\location.local.json') | ConvertFrom-Json
 if ($provider.scriptPath -ne (Join-Path $bundleHelper 'scripts\Invoke-NotifyRelay.ps1') -or $pointer.configPath -ne (Join-Path $bundlePlugin 'config.local.json')) {throw 'Relocated paths were not initialized'}
 if ($provider.mode -ne 'Send' -or !$provider.allowSend -or !$helper.allowSend -or $helper.resumeTransport -ne 'desktop_uri' -or $provider.maxMessageCharacters -ne 2400 -or $helper.stateDirectory -ne './keep-ledger') {throw 'Bundle settings mismatch or ledger path changed'}
 & $installer -PluginDirectory $bundlePlugin -BundleRoot $bundle -PaseoCliPath $mock -DestinationThreadId $second -Mode Preview -MaxMessageCharacters 1500 -NonInteractive
 $provider=Get-Content -Raw -LiteralPath (Join-Path $bundlePlugin 'config.local.json') | ConvertFrom-Json
-$helper=Get-Content -Raw -LiteralPath (Join-Path $bundleHelper 'relay.config.example.json') | ConvertFrom-Json
+$helper=Get-Content -Raw -LiteralPath (Join-Path $bundleHelper 'relay.config.local.json') | ConvertFrom-Json
 if ($provider.destinationThreadId -ne $second -or $provider.allowSend -or $helper.allowSend) {throw 'Preview did not disable both send gates'}
 Write-Host 'PASS: relocated Korean/space bundle, no runtime SDK installation dependency, CheckOnly, both mode gates, destination, limit, runtime pointer, preserved ledger. Mock CLI only; no actual queue or wake.'

@@ -130,16 +130,18 @@ try {
     $parsedId=[guid]::Empty
     if (![guid]::TryParseExact($DestinationThreadId,'D',[ref]$parsedId)) { throw 'Destination must be a UUID in xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx form.' }
     $DestinationThreadId=$parsedId.ToString('D')
-    $helperPath=$null; $helperConfig=$null; $locationPath=Join-Path $PluginDirectory 'server\location.example.json'
+    $helperPath=$null; $helperConfig=$null; $locationPath=Join-Path $PluginDirectory 'server\location.local.json'
     if ($BundleRoot -or $usingExisting) {
         if ($BundleRoot) {
             $BundleRoot=(Resolve-Path -LiteralPath $BundleRoot).Path
             $config.scriptPath=Join-Path $BundleRoot 'notify-relay\scripts\Invoke-NotifyRelay.ps1'
-            $helperPath=Join-Path $BundleRoot 'notify-relay\relay.config.example.json'
+            $helperPath=Join-Path $BundleRoot 'notify-relay\relay.config.local.json'
             $config.relayConfigPath=$helperPath
-        } else {$helperPath=$sourceHelperPath}
+        } else {$helperPath=Join-Path (Split-Path $sourceHelperPath) 'relay.config.local.json'}
+        $config.relayConfigPath=$helperPath
         $config.powershell=(Get-Process -Id $PID).Path
-        $helperConfig=Get-Content -Raw -LiteralPath $(if($migrationSource){$sourceHelperPath}else{$helperPath}) | ConvertFrom-Json
+        $helperReadPath=if($migrationSource){$sourceHelperPath}elseif(Test-Path -LiteralPath $helperPath){$helperPath}elseif($usingExisting -and (Test-Path -LiteralPath $sourceHelperPath)){$sourceHelperPath}else{Join-Path (Split-Path $helperPath) 'relay.config.example.json'}
+        $helperConfig=Get-Content -Raw -LiteralPath $helperReadPath | ConvertFrom-Json
         if ($migrationSource) {
             $oldState=[string]$helperConfig.stateDirectory
             if (![IO.Path]::IsPathRooted($oldState)) {$oldState=Join-Path (Split-Path $sourceHelperPath) $oldState}
@@ -175,7 +177,8 @@ try {
         $helperConfig.codexExecutable=$codexCommand.Source
     }
     foreach ($key in @('powershell','scriptPath','relayConfigPath')) {
-        if (![IO.Path]::IsPathRooted([string]$config.$key) -or !(Test-Path -LiteralPath $config.$key -PathType Leaf)) { throw "Configured $key does not exist as an absolute file path." }
+        $checkPath=if($key -eq 'relayConfigPath' -and $helperReadPath){$helperReadPath}else{$config.$key}
+        if (![IO.Path]::IsPathRooted([string]$checkPath) -or !(Test-Path -LiteralPath $checkPath -PathType Leaf)) { throw "Configured $key does not exist as an absolute file path." }
     }
     Write-Host "Destination: $DestinationThreadId"
     Write-Host "Mode: $($config.mode); allowSend: $($config.allowSend); pluginsEnabled: $enabled"
@@ -211,12 +214,14 @@ try {
     Write-Host "Configuration saved; backup: $backup"
     if ($BundleRoot -or $usingExisting) {
         $helperBackup="$helperPath.backup-$([guid]::NewGuid().ToString('N'))"
-        Copy-Item -LiteralPath $helperPath -Destination $helperBackup
+        if(Test-Path -LiteralPath $helperPath){Copy-Item -LiteralPath $helperPath -Destination $helperBackup}
         [IO.File]::WriteAllText($helperPath,($helperConfig | ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
         Write-Host "Helper configuration saved; backup: $helperBackup"
     }
     [IO.Directory]::CreateDirectory((Split-Path $locationPath)) | Out-Null
-    [IO.File]::WriteAllText($locationPath,(@{configPath=$configPath}|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
+    $pointer=Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'server\location.example.json') | ConvertFrom-Json
+    $pointer.configPath=$configPath
+    [IO.File]::WriteAllText($locationPath,($pointer|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
     if ($alreadyInstalled -and !$migrationSource) {
         Write-Host 'Configuration updated. Plugin was not installed, removed, enabled, or reloaded.'
         Write-Host 'Reload script-relay-provider to apply destination, mode, and message-length configuration.'

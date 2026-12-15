@@ -1,3 +1,11 @@
+# Current development update
+
+Only RELAY v1 is accepted. server/protocol.ts and Read-RelayNotification.ps1
+validate the same seven fields and separate body/wire length without changing
+forwarded text. Config templates remain immutable; generated *.local.json files
+are ignored and excluded from ZIP. Run setup before plugin load and npm lifecycle
+hooks before development typecheck/tests. See MANUAL-UPDATE.md for reset steps.
+
 # Development
 
 See the root README for pinned dependencies and test commands. Runtime source is

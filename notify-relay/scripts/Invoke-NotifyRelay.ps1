@@ -5,20 +5,19 @@ param(
     [Parameter(Mandatory,ParameterSetName='File')][string]$InputPath,
     [Parameter(Mandatory)][string]$ConfigPath,
     [Parameter(Mandatory)][string]$DestinationThreadId,
+    [int]$PayloadLimitExclusive=500,
+    [int]$MessageLimitExclusive=1500,
     [ValidateSet('Preview','Send','Simulate')][string]$Mode='Preview',
     [ValidateSet('Queued','ResumeFailed','Unknown','Failed')][string]$Simulation='Queued'
 )
 $ErrorActionPreference='Stop'
 if ($PSCmdlet.ParameterSetName -eq 'File') { $Message=[IO.File]::ReadAllText((Resolve-Path -LiteralPath $InputPath),[Text.Encoding]::UTF8) }
-if ($Message -notmatch '\[작업 통보 / RELAY\]') { throw 'Missing [작업 통보 / RELAY] header.' }
+$notification=& (Join-Path $PSScriptRoot 'Read-RelayNotification.ps1') -Message $Message -PayloadLimitExclusive $PayloadLimitExclusive -MessageLimitExclusive $MessageLimitExclusive
 $configFile=(Resolve-Path -LiteralPath $ConfigPath).Path
 $config=Get-Content -Raw -LiteralPath $configFile | ConvertFrom-Json
 if ($config.resumeTransport -and $config.resumeTransport -notin @('cli','desktop_uri')) { throw 'Unsupported resumeTransport; use cli or desktop_uri.' }
 $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Message))).ToLowerInvariant()
-$idMatch=[regex]::Match($Message,'(?m)(?:^\s*event_id\s*[:=]\s*|"event_id"\s*:\s*)["'']?([a-zA-Z0-9_.:-]+)')
-if (!$idMatch.Success) { $idMatch=[regex]::Match($Message,'message-id="([a-zA-Z0-9_-]+)"') }
-if (!$idMatch.Success) { $idMatch=[regex]::Match($Message,'(?m)^통보 ID:\s*([a-zA-Z0-9_-]+)\s*$') }
-$messageId=if ($idMatch.Success) {$idMatch.Groups[1].Value} else {"sha256-$hash"}
+$messageId=$notification.fields['event_id'].ToLowerInvariant()
 $payload=$Message
 $target=$DestinationThreadId
 $desktopWake=($config.resume -eq $true -and $config.resumeTransport -eq 'desktop_uri')

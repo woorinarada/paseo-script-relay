@@ -12,6 +12,7 @@ export interface LocalConfig {
   allowSend: boolean;
   timeoutMs: number;
   maxMessageCharacters?: number;
+  maxPayloadCharacters?: number;
 }
 export const DEFAULT_MESSAGE_LIMIT = 1500; // exclusive, as with the original 500 policy
 export interface RunResult { exitCode: number | null; stdout: string; stderr: string; result?: Record<string, unknown>; error?: string }
@@ -28,6 +29,8 @@ export async function readConfig(path: string): Promise<LocalConfig> {
   if (!Number.isInteger(c.timeoutMs) || c.timeoutMs < 1000 || c.timeoutMs > 120000) throw new Error('Invalid timeoutMs');
   if (c.maxMessageCharacters === undefined) c.maxMessageCharacters = DEFAULT_MESSAGE_LIMIT;
   if (!Number.isSafeInteger(c.maxMessageCharacters) || c.maxMessageCharacters < 1) throw new Error('Invalid maxMessageCharacters');
+  c.maxPayloadCharacters ??= 500;
+  if (!Number.isSafeInteger(c.maxPayloadCharacters) || c.maxPayloadCharacters < 1) throw new Error('Invalid maxPayloadCharacters');
   return c;
 }
 
@@ -44,11 +47,12 @@ export function createRunner(configPath: string, snapshot?: LocalConfig): Runner
       // All message content travels in a file, never in executable command text.
       // Constant bootstrap only: none of this code is assembled from message/config text.
       // Explicit UTF-8 avoids Windows console-codepage corruption of JSON stdout.
-      const bootstrap = '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; & $env:PASEO_RELAY_SCRIPT -ConfigPath $env:PASEO_RELAY_CONFIG -DestinationThreadId $env:PASEO_RELAY_DESTINATION -InputPath $env:PASEO_RELAY_INPUT -Mode $env:PASEO_RELAY_MODE; $relaySucceeded=$?; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; if (-not $relaySucceeded) { exit 1 }';
+      const bootstrap = '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; & $env:PASEO_RELAY_SCRIPT -ConfigPath $env:PASEO_RELAY_CONFIG -DestinationThreadId $env:PASEO_RELAY_DESTINATION -InputPath $env:PASEO_RELAY_INPUT -Mode $env:PASEO_RELAY_MODE -PayloadLimitExclusive $env:PASEO_RELAY_PAYLOAD_LIMIT -MessageLimitExclusive $env:PASEO_RELAY_MESSAGE_LIMIT; $relaySucceeded=$?; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; if (-not $relaySucceeded) { exit 1 }';
       const args = ['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(bootstrap,'utf16le').toString('base64')];
       return await new Promise<RunResult>((resolve, reject) => {
         const child = spawn(config.powershell, args, { shell: false, windowsHide: true, env: {
           ...env, PASEO_RELAY_SCRIPT:config.scriptPath, PASEO_RELAY_CONFIG:config.relayConfigPath,
+          PASEO_RELAY_PAYLOAD_LIMIT:String(config.maxPayloadCharacters ?? 500), PASEO_RELAY_MESSAGE_LIMIT:String(config.maxMessageCharacters ?? 1500),
           PASEO_RELAY_DESTINATION:config.destinationThreadId, PASEO_RELAY_INPUT:inputPath, PASEO_RELAY_MODE:config.mode,
         }, stdio: ['ignore','pipe','pipe'] });
         let stdout = '', stderr = '', stopped: string | undefined;

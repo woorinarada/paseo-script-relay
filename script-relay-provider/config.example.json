@@ -6,5 +6,6 @@
   "mode": "Preview",
   "allowSend": false,
   "timeoutMs": 75000,
-  "maxMessageCharacters": 1500
+  "maxMessageCharacters": 1500,
+  "maxPayloadCharacters": 500
 }
