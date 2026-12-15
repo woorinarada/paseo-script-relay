@@ -9,9 +9,11 @@ param(
     [ValidateSet('Preview','Send')][string]$Mode,
     [ValidateRange(1,1000000)][int]$MaxMessageCharacters,
     [switch]$NonInteractive,
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [switch]$Reload
 )
 $ErrorActionPreference='Stop'
+if ($Reload -and $CheckOnly) { throw '-Reload cannot be combined with -CheckOnly' }
 
 function Find-PaseoCli {
     param([string]$ExplicitPath)
@@ -45,6 +47,28 @@ function Invoke-Paseo {
     $output = & $script:relayCli @CliArguments
     if ($LASTEXITCODE -ne 0) { throw "Paseo command failed (exit $LASTEXITCODE): $($CliArguments -join ' ')" }
     return ($output -join "`n")
+}
+
+# Fingerprint of the runtime code Paseo loads (provider) and the helper scripts it
+# runs. Settings-only updates leave the registered code in place; a mismatch means
+# the old protocol would keep running after reload.
+function Get-CodeFingerprint([string]$PluginDir,[string]$HelperScriptsDir) {
+    $entries=[Collections.Generic.List[string]]::new()
+    $providerFiles=@('paseo-plugin.json','index.server.ts')
+    $serverDir=Join-Path $PluginDir 'server'
+    if (Test-Path -LiteralPath $serverDir) { $providerFiles+=@(Get-ChildItem -LiteralPath $serverDir -Filter '*.ts' -File | Sort-Object Name | ForEach-Object {"server/$($_.Name)"}) }
+    foreach($name in $providerFiles) {
+        $path=Join-Path $PluginDir $name
+        $entries.Add("provider/${name}:"+$(if(Test-Path -LiteralPath $path -PathType Leaf){(Get-FileHash -LiteralPath $path).Hash}else{'missing'}))
+    }
+    if ($HelperScriptsDir) {
+        foreach($name in @('Invoke-NotifyRelay.ps1','Read-RelayNotification.ps1','Invoke-CodexDesktopWake.ps1')) {
+            $path=Join-Path $HelperScriptsDir $name
+            $entries.Add("helper/${name}:"+$(if(Test-Path -LiteralPath $path -PathType Leaf){(Get-FileHash -LiteralPath $path).Hash}else{'missing'}))
+        }
+    }
+    $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($entries -join "`n"))))
+    return $hash.Substring(0,16).ToLowerInvariant()
 }
 
 function Get-StateFiles([string]$Source,[string]$Destination) {
@@ -93,10 +117,20 @@ try {
     if ($alreadyInstalled -and $installed[0].path -and ![string]::Equals([IO.Path]::GetFullPath($installed[0].path).TrimEnd('\'),$PluginDirectory.TrimEnd('\'),[StringComparison]::OrdinalIgnoreCase)) {
         Write-Host "Existing installation: $($installed[0].path)"
         Write-Host "This bundle: $PluginDirectory"
+        $registeredConfigPath=Join-Path $installed[0].path 'config.local.json'
+        $registeredScripts=if(Test-Path -LiteralPath $registeredConfigPath){$registeredScript=[string](Get-Content -Raw -LiteralPath $registeredConfigPath | ConvertFrom-Json).scriptPath; if($registeredScript){Split-Path $registeredScript}}
+        $bundleScripts=if($BundleRoot){Join-Path $BundleRoot 'notify-relay\scripts'}
+        if (!$bundleScripts -or !$registeredScripts) {$bundleScripts=$null; $registeredScripts=$null}
+        $bundleCode=Get-CodeFingerprint $PluginDirectory $bundleScripts
+        $registeredCode=Get-CodeFingerprint $installed[0].path $registeredScripts
+        $codeDiffers=$bundleCode -ne $registeredCode
+        Write-Host "Code fingerprint: this bundle $bundleCode / registered installation $registeredCode$(if($codeDiffers){' (DIFFERENT)'}else{' (identical)'})"
+        $staleCodeMessage='The registered installation runs different code from this bundle. Existing updates settings only; Paseo would keep loading the old Provider/helper (for example an old header format) even after reload. Choose Migrate, or replace the code at the registered installation and run its own installer.'
         if ($InstallationAction -eq 'Ask') {
             if ($CheckOnly) {$InstallationAction='Existing'}
             elseif ($NonInteractive) {throw 'Choose -InstallationAction Existing or Migrate for a different registered directory.'}
             else {
+                if ($codeDiffers) {Write-Host "WARNING: $staleCodeMessage" -ForegroundColor Yellow}
                 Write-Host '1: Update settings at existing installation (default; reload manually).'
                 Write-Host '2: Migrate registration to this bundle, preserving records (brief provider interruption).'
                 Write-Host '3: Cancel.'
@@ -105,6 +139,10 @@ try {
             }
         }
         if ($InstallationAction -eq 'Existing') {
+            if ($codeDiffers) {
+                if ($CheckOnly) {Write-Host "WARNING: $staleCodeMessage" -ForegroundColor Yellow}
+                else {throw "$staleCodeMessage No changes made."}
+            }
             $PluginDirectory=(Resolve-Path -LiteralPath $installed[0].path).Path
             $BundleRoot=$null; $usingExisting=$true
         } else {
@@ -112,8 +150,9 @@ try {
             $migrationSource=(Resolve-Path -LiteralPath $installed[0].path).Path
         }
     }
-    $action=if ($migrationSource) {'Migrate registration to this bundle (remove old registration, retain records, install new path)'} elseif ($alreadyInstalled) {'Update configuration (no install/reload)'} else {'Save configuration and install plugin'}
+    $action=if ($migrationSource) {'Migrate registration to this bundle (remove old registration, retain records, install new path)'} elseif ($alreadyInstalled) {if($Reload){'Update configuration and reload the registered plugin'}else{'Update configuration (no install/reload)'}} else {'Save configuration and install plugin'}
     Write-Host "Action: $action"
+    Write-Host "Provider code to be loaded: $PluginDirectory (fingerprint $(Get-CodeFingerprint $PluginDirectory $null))"
     $configPath=Join-Path $PluginDirectory 'config.local.json'
     $sourceConfigPath=if ($migrationSource) {Join-Path $migrationSource 'config.local.json'} else {$configPath}
     $readConfigPath=if(Test-Path -LiteralPath $sourceConfigPath){$sourceConfigPath}else{Join-Path (Split-Path $sourceConfigPath) 'config.example.json'}
@@ -223,9 +262,18 @@ try {
     $pointer.configPath=$configPath
     [IO.File]::WriteAllText($locationPath,($pointer|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
     if ($alreadyInstalled -and !$migrationSource) {
+        if (!$enabled) { Write-Host 'Plugins are currently disabled; configuration is saved but the provider will not run until enabled. Not reloaded.'; return }
+        if ($Reload) {
+            # Same daemon (--host) the installer inspected; reload recompiles the registered code.
+            Invoke-Paseo @('--host',$hostAddress,'plugin','reload',$pluginId) | Write-Host
+            $reloaded=@((Invoke-Paseo @('--host',$hostAddress,'plugin','ls','--json') | ConvertFrom-Json) | Where-Object id -EQ $pluginId)
+            if ($reloaded.Count -ne 1 -or $reloaded[0].status -notin @('running','disabled')) {throw "Plugin did not reload: $(if($reloaded.Count){$reloaded[0].status}else{'missing'})"}
+            Write-Host "Configuration updated and $pluginId reloaded on $hostAddress (status: $($reloaded[0].status))."
+            return
+        }
         Write-Host 'Configuration updated. Plugin was not installed, removed, enabled, or reloaded.'
-        Write-Host 'Reload script-relay-provider to apply destination, mode, and message-length configuration.'
-        if (!$enabled) { Write-Host 'Plugins are currently disabled; configuration is saved but the provider will not run until enabled.' }
+        Write-Host 'Paseo keeps running the previously loaded Provider code and settings until reload. Updated code files are NOT loaded until then either:'
+        Write-Host "  & '$script:relayCli' --host $hostAddress plugin reload $pluginId"
         return
     }
     Write-Host 'Installing trusted local plugin on the local daemon...'
@@ -241,6 +289,7 @@ try {
     if ($verified.Count -ne 1 -or ($verified[0].path -and ![string]::Equals([IO.Path]::GetFullPath($verified[0].path),$PluginDirectory,[StringComparison]::OrdinalIgnoreCase))) {throw 'Installed registration could not be verified.'}
     if ($verified[0].status -notin @('running','disabled')) {throw "Plugin did not load: $($verified[0].status)"}
     $migrationRemoved=$false
+    if ($Reload) {Write-Host 'Freshly installed from the path above; a separate reload was not needed.'}
     Write-Host 'Install command succeeded. Verify script-relay-provider is running in the listing above.'
     Write-Host 'No agent was created and no relay message was sent. Inspect the mode shown above before use.'
 } catch {

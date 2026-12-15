@@ -4,17 +4,17 @@ param(
  [Parameter(Mandatory)][string]$DestinationThreadId,
  [ValidateSet('Preview','Send')][string]$Mode='Preview',
  [ValidateSet('Ask','Existing','Migrate')][string]$InstallationAction='Ask',
+ # Omit to keep the existing exclusive limit (new installations default to 1500).
+ [ValidateRange(1,1000000)][int]$MaxMessageCharacters,
  [string]$PaseoCliPath,
+ [switch]$NonInteractive,
  [switch]$Apply,
  [switch]$Reload
 )
 $ErrorActionPreference='Stop'
 if($Reload -and !$Apply){throw '-Reload requires -Apply'}
-$parameters=@{DestinationThreadId=$DestinationThreadId;Mode=$Mode;MaxMessageCharacters=1500;InstallationAction=$InstallationAction;CheckOnly=(!$Apply)}
-if($PaseoCliPath){$parameters.PaseoCliPath=$PaseoCliPath}
+$parameters=@{DestinationThreadId=$DestinationThreadId;Mode=$Mode;InstallationAction=$InstallationAction;CheckOnly=(!$Apply);NonInteractive=$NonInteractive;Reload=$Reload}
+foreach($name in @('MaxMessageCharacters','PaseoCliPath')){if($PSBoundParameters.ContainsKey($name)){$parameters[$name]=$PSBoundParameters[$name]}}
+# The installer discovers the CLI and reloads on the same local daemon (--host) it inspected.
 & (Join-Path $PSScriptRoot 'Install-ScriptRelay.ps1') @parameters
-if($Reload){
- $cli=if($PaseoCliPath){$PaseoCliPath}elseif(Get-Command paseo.cmd -ErrorAction SilentlyContinue){(Get-Command paseo.cmd).Source}else{Join-Path $env:ProgramFiles 'Paseo\resources\bin\paseo.cmd'}
- & $cli plugin reload script-relay-provider
- if($LASTEXITCODE -ne 0){throw 'Provider reload failed'}
-}
+if($LASTEXITCODE -and $LASTEXITCODE -ne 0){exit $LASTEXITCODE}

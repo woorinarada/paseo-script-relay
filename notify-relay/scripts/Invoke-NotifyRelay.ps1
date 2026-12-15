@@ -17,6 +17,9 @@ $configFile=(Resolve-Path -LiteralPath $ConfigPath).Path
 $config=Get-Content -Raw -LiteralPath $configFile | ConvertFrom-Json
 if ($config.resumeTransport -and $config.resumeTransport -notin @('cli','desktop_uri')) { throw 'Unsupported resumeTransport; use cli or desktop_uri.' }
 $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Message))).ToLowerInvariant()
+# contentHash preserves the complete received text (with transport metadata);
+# bodyHash identifies the event itself, so a metadata-only difference is a duplicate.
+$bodyHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($notification.body))).ToLowerInvariant()
 $messageId=$notification.fields['event_id'].ToLowerInvariant()
 $payload=$Message
 $target=$DestinationThreadId
@@ -43,11 +46,13 @@ try {
     $lock=[IO.File]::Open((Join-Path $root '.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
     if (Test-Path -LiteralPath $recordPath) {
         $prior=Get-Content -Raw -LiteralPath $recordPath | ConvertFrom-Json
-        if ($prior.contentHash -ne $hash) { throw 'Message ID reused with changed content; operator review required.' }
-        [ordered]@{status='duplicate';messageId=$messageId;previous=$prior} | ConvertTo-Json -Depth 8
+        # Records without bodyHash predate this check: keep the strict full-text comparison.
+        $sameEvent=if ($prior.bodyHash) {$prior.bodyHash -eq $bodyHash} else {$prior.contentHash -eq $hash}
+        if (!$sameEvent) { throw 'Message ID reused with changed content; operator review required.' }
+        [ordered]@{status='duplicate';messageId=$messageId;transportMetadataChanged=($prior.contentHash -ne $hash);previous=$prior} | ConvertTo-Json -Depth 8
         return
     }
-    $record=[ordered]@{messageId=$messageId;contentHash=$hash;destination=$target;mode=$Mode;status='uncertain';queueId=$null;resume='unknown';receipt='unverified';startedUtc=[DateTime]::UtcNow.ToString('o')}
+    $record=[ordered]@{messageId=$messageId;contentHash=$hash;bodyHash=$bodyHash;destination=$target;mode=$Mode;status='uncertain';queueId=$null;resume='unknown';receipt='unverified';startedUtc=[DateTime]::UtcNow.ToString('o')}
     # Persist before launching. A crash cannot silently cause an automatic resend.
     $record | ConvertTo-Json | Set-Content -LiteralPath $recordPath -Encoding utf8
     $output=''; $exitCode=-1

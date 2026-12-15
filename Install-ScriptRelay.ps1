@@ -7,10 +7,11 @@ param(
     [string]$PaseoCliPath,
     [ValidateSet('Ask','Existing','Migrate')][string]$InstallationAction='Ask',
     [switch]$CheckOnly,
-    [switch]$NonInteractive
+    [switch]$NonInteractive,
+    [switch]$Reload
 )
 $ErrorActionPreference='Stop'
-$arguments=@{PluginDirectory=(Join-Path $PSScriptRoot 'script-relay-provider');BundleRoot=$PSScriptRoot;CheckOnly=$CheckOnly;NonInteractive=$NonInteractive;InstallationAction=$InstallationAction}
+$arguments=@{PluginDirectory=(Join-Path $PSScriptRoot 'script-relay-provider');BundleRoot=$PSScriptRoot;CheckOnly=$CheckOnly;NonInteractive=$NonInteractive;InstallationAction=$InstallationAction;Reload=$Reload}
 foreach($name in @('DestinationThreadId','Mode','MaxMessageCharacters','PaseoCliPath')) {
     if($PSBoundParameters.ContainsKey($name)){$arguments[$name]=$PSBoundParameters[$name]}
 }

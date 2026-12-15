@@ -21,4 +21,4 @@ foreach($key in @('event_id','source_agent','target_thread')) {
     if ($fields[$key] -notmatch '^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') {throw 'invalid_uuid'}
 }
 if ($fields['status'] -cnotin @('running','completed','failed','blocked','waiting_input','cancelled')) {throw 'invalid_status'}
-[pscustomobject]@{fields=$fields;payloadCharacterCount=$count}
+[pscustomobject]@{fields=$fields;payloadCharacterCount=$count;body=$body}

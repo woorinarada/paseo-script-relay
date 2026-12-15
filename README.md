@@ -87,12 +87,15 @@ pwsh -NoProfile -File .\Install-ScriptRelay.ps1 -CheckOnly -NonInteractive -Dest
 ## Update, relocation and removal
 
 Run the root installer again to update thread UUID, mode and length. Reload the
-Provider with `paseo plugin reload script-relay-provider` after settings changes.
+Provider after settings or code changes: add `-Reload` to the installer (it reloads
+on the same local daemon it inspected) or run `paseo plugin reload script-relay-provider`.
 It snapshots configuration until reload; the helper reads its JSON for each invocation.
 
 If another directory already owns this plugin ID, choose **1** to update that
 installation's settings, **2** to migrate registration to this bundle, or **3**
-to cancel. Option 1 does not copy new source code. Migration briefly stops the
+to cancel. Option 1 does not copy new source code and is refused when the
+registered installation's code differs from this bundle (the installer prints both
+code fingerprints); otherwise the old Provider would stay loaded. Migration briefly stops the
 Provider, preserves and copies session/deduplication state, rejects conflicting
 state files, and attempts old-registration restoration if the new install fails.
 Do this while senders are idle. Original files remain; verify session reopening

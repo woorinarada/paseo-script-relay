@@ -9,8 +9,11 @@ new release, or existing-session update was performed automatically.
    records. Keep the original thread IDs; new sessions are not required.
 2. Use this updated source folder, not the old v0.1.0 release ZIP. When selecting
    Existing from a different folder, only settings are updated: that does NOT
-   deploy the new protocol code. To use this folder's code, choose Migrate or
-   replace the code at the registered installation before reloading.
+   deploy the new protocol code. The installer prints code fingerprints for this
+   bundle and the registered installation and refuses Existing when they differ.
+   To use this folder's code, choose Migrate, or replace the code at the
+   registered installation and run that installation's own Reset/installer.
+   Replaced code files are not loaded until the plugin is reloaded.
 3. Run a read-only preflight (replace the placeholder with your CHAT Codex UUID):
 
 ```powershell
@@ -23,6 +26,19 @@ and installs the new registration; a same-path update needs a reload:
 ```powershell
 pwsh -NoProfile -File .\Reset-Relay.ps1 -DestinationThreadId <CODEX-UUID> -InstallationAction Migrate -Mode Preview -Apply -Reload
 ```
+
+`-Reload` is performed by the installer on the same local daemon (`--host`) and
+CLI it inspected, then checks that the plugin is running. Reset keeps the existing
+exclusive message limit; pass `-MaxMessageCharacters` only to change it.
+
+Upgrading a v0.1.0 folder in place: v0.1.0 wrote machine values into the tracked
+`server/location.example.json` and `notify-relay/relay.config.example.json`.
+Back them up before pulling/replacing files. The installer reads the old helper
+values once (when no `relay.config.local.json` exists yet) and writes the ignored
+`*.local.json` files; afterwards restore the tracked templates
+(`git checkout -- script-relay-provider/server/location.example.json notify-relay/relay.config.example.json`).
+The Provider imports `server/location.local.json` at compile time, so run the
+installer before reloading new code; without it the reload fails to load.
 
 The installer creates ignored files from immutable templates:
 script-relay-provider/config.local.json,
@@ -40,6 +56,11 @@ never written. Do not run two configurations against different empty ledgers.
 
 ## User-run checks
 
+- Confirm the loaded Provider is v1: an ignored/rejected result from the v1
+  Provider contains `"expectedHeader": "[RELAY v1]"`. An `ignored` /
+  `missing_or_invalid_header` result without that field for a valid v1 message
+  means the old Provider code is still loaded (reload or migrate it).
+
 - Record hashes of all three example JSON files before and after installation
   and settings update: they must remain equal. `git status --short` must not
   expose installed paths/IDs; `git check-ignore` must match the three local files.
@@ -53,7 +74,14 @@ never written. Do not run two configurations against different empty ledgers.
 - Stop uncertain/duplicate events; do not automatically retry or replay history.
 - Optional full mock suite: `pwsh -NoProfile -File .\Test-Relay.ps1`.
 
-This update ran type checking, three focused Node tests and helper Preview/
-Simulate checks. Full installer/migration/live delivery regression is deliberately
-left for manual validation. New tests replace old-format fixtures; previous
-v0.1.0 results must not be presented as validation of this change.
+This update ran type checking, 13 Node Provider tests and Test-Relay.ps1 with mock
+CLI/Simulate only. Live installer/migration/reload/delivery regression is left for
+manual validation; previous v0.1.0 results must not be presented as validation
+of this change.
+
+Duplicate handling: helper records now store `bodyHash` (the v1 body without the
+trailing `<paseo-message .../>` metadata) beside `contentHash` (complete text). The
+same event_id with the same body but different transport metadata is reported as
+`duplicate` with `transportMetadataChanged: true` (never requeued); a changed body
+still stops for operator review. Records written before this change have no
+`bodyHash` and keep the strict complete-text comparison.

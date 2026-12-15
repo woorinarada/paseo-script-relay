@@ -1,8 +1,10 @@
 # Current development validation
 
-The breaking v1/local-settings update passed type checking, three focused Node
-tests, helper Preview/Simulate checks and PowerShell syntax checks. Full install,
-migration, live queue and final ChatGPT checks were NOT run for this update.
+The breaking v1/local-settings update passes type checking, 13 Node Provider tests
+(the v0.1.0 regression intent restored in v1 form, including real PowerShell
+Preview and helper Simulate) and Test-Relay.ps1 (helper, installer, path switch/
+migration/Reset reload with a mock CLI, bundle). Live install, migration, reload,
+queue and final ChatGPT checks were NOT run for this update.
 The sections below describe the earlier baseline, not proof of this new build.
 See MANUAL-UPDATE.md for the user-run verification plan.
 

@@ -5,7 +5,7 @@ import { createRunner, readConfig, DEFAULT_MESSAGE_LIMIT, type Runner } from './
 import { dirname, join } from 'node:path';
 import { SessionStore, persistenceFor, type StoredSession } from './session-store.ts';
 import type { ProviderTimelineItem } from '@getpaseo/plugin/server/provider';
-import { validateNotification } from './protocol.ts';
+import { validateNotification, HEADER } from './protocol.ts';
 import location from './location.local.json' with { type: 'json' };
 
 const supported = ['prompt.message','session.persistence','session.archive','session.unarchive'] as const;
@@ -115,12 +115,13 @@ export function createScriptProvider(
               await append(s,{type:'user_message',id:`user:${turnId}`,text,clientMessageId:p.clientMessageId},sessionId);
               const characterCount=Array.from(text).length;
               if (characterCount >= limitExclusive) {
-                await report({outcome:'rejected',reason:'message_too_long',characterCount,limitExclusive,queue:'not_attempted'});
+                await report({outcome:'rejected',reason:'message_too_long',characterCount,limitExclusive,expectedHeader:HEADER,queue:'not_attempted'});
                 return;
               }
+              // expectedHeader identifies the loaded protocol version; pre-v1 Providers omit it.
               const validation=validateNotification(text,config?.maxPayloadCharacters ?? 500);
               if (!validation.valid) {
-                await report({outcome:validation.reason==='missing_or_invalid_header'?'ignored':'rejected',reason:validation.reason,characterCount,queue:'not_attempted'});
+                await report({outcome:validation.reason==='missing_or_invalid_header'?'ignored':'rejected',reason:validation.reason,characterCount,expectedHeader:HEADER,queue:'not_attempted'});
                 return;
               }
               const result=await effectiveRunner(text,controller.signal,s.config.env);
