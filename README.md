@@ -2,6 +2,49 @@
 
 [한국어 안내](README.ko.md) · [CHAT-RELAY setup](CHAT-RELAY-SETUP.md) · [Validation](VALIDATION.md)
 
+**Keep your ChatGPT conversations. Delegate the work. Get status updates back.**
+
+Paseo Script Relay is an experimental, lightweight Windows bridge that delivers
+work-status notifications from remote agents to the ChatGPT conversation that
+originally requested the work.
+
+## Why use it?
+
+If you already use ChatGPT as a personal assistant or project manager, its
+existing conversations contain valuable context. You can keep that context
+while delegating execution to external agents such as Claude Code or Codex
+through a separately configured Paseo workflow.
+
+- Receive completion, failure, or approval-needed notifications in the original chat.
+- Avoid manually copying status messages between agent sessions and ChatGPT.
+- Keep detailed work results in the work session, not in the notification.
+- Use a persistent, model-free receiver rather than an LLM polling for work status.
+
+### How it works
+
+```mermaid
+flowchart TD
+    A["Existing ChatGPT conversation"] -->|"Delegate via your configured workflow"| B["Paseo work agent"]
+    B -->|"Short status event"| C["Script Relay Provider (no model)"]
+    C --> D["PowerShell helper: queue + wake"]
+    D --> E["Codex CHAT-RELAY (uses model quota)"]
+    E -->|"Forward original status text"| A
+```
+
+For example, ask Claude Code through your existing Paseo workflow to complete
+a task. When the work agent finishes, it can send a short status notification
+through the relay, returning the notification to the original ChatGPT conversation.
+You can then review the status and decide what to do next without switching chats
+just to collect it.
+
+This project implements the **return notification path**, not the outbound task
+dispatcher or a full orchestration platform. The current integration uses Paseo;
+other orchestrators or applications may be able to reuse the helper, but those
+integrations are not validated. No particular reduction in total model usage is
+guaranteed.
+
+## Relay internals
+
 Experimental Windows relay for short work-status notifications:
 
 `remote sender → Paseo Script Relay (no model) → Codex CHAT-RELAY → originating ChatGPT chat`
@@ -84,6 +127,12 @@ committed after setup. Provider settings are `script-relay-provider/config.local
 The installer manages `server/location.example.json` as a compiled path pointer;
 leave its published template blank and rerun setup after moving the bundle.
 
+**Important for Git clones:** the installer writes local values into these tracked
+example files. Keep populated copies private. Before committing or pushing, review
+`git status` and `git diff --cached`; do not stage populated example files, local
+settings or delivery records. Prefer installing from an extracted release ZIP
+outside a source checkout when you intend to contribute changes.
+
 ## Delivery states and limits
 
 | State | Meaning |
@@ -106,7 +155,9 @@ The wake URI `codex://threads/wake/<UUID>` was verified on the Desktop version
 above. It is an observed installed-version entry point, not a promised stable
 public API. Recheck after Desktop updates. No server or replacement thread is created.
 
-Messages must start with `[작업 통보 / RELAY]`. Unicode code points in the whole
+Messages must start with `[작업 통보 / RELAY]`. Keep the Korean protocol header
+and field labels exactly as shown in the [sender guide](script-relay-provider/SENDER-GUIDE.md),
+even when the work title and summary are in English. Unicode code points in the whole
 received message, including metadata, are counted. No truncation or rewriting.
 Ordinary messages are ignored, oversized notifications rejected, and individual
 errors finish normally so later messages can run. No automatic resend, polling,

@@ -14,7 +14,10 @@ or configure host credentials or create sender agents.
 
 ## Format
 
-The first line must be exactly `[작업 통보 / RELAY]`. Use a new UUID event_id for
+The first line must be exactly `[작업 통보 / RELAY]`. The Korean header and field
+labels in the example are part of the current protocol: keep them unchanged,
+even when the notification's work title and summary are in another language.
+Use a new UUID event_id for
 each logical event; keep it unchanged if reconciling the same event. Never change
 content under a reused ID. Generate UUIDs with `[guid]::NewGuid().ToString()` or
 your language's UUID library. All IDs below are synthetic examples; replace them
