@@ -2,58 +2,43 @@
 
 [한국어 안내](README.ko.md) · [CHAT-RELAY setup](CHAT-RELAY-SETUP.md) · [Validation](VALIDATION.md)
 
-**Keep your ChatGPT conversations. Delegate the work. Get status updates back.**
+**Keep your orchestration tools. Close the communication loop.**
 
-Paseo Script Relay is an experimental, lightweight Windows bridge that delivers
-work-status notifications from remote agents to the ChatGPT conversation that
-originally requested the work.
+Delegate tasks from ChatGPT to external AI agents using your existing tools,
+and receive status notifications back in the original conversation.
 
-## Why use it?
+An experimental Windows integration for Paseo, with pasear (MCP) as an example
+of the existing outbound task delegation path.
 
-If you already use ChatGPT as a personal assistant or project manager, its
-existing conversations contain valuable context. You can keep that context
-while delegating execution to external agents such as Claude Code or Codex
-through a separately configured Paseo workflow.
-
-- Receive completion, failure, or approval-needed notifications in the original chat.
-- Avoid manually copying status messages between agent sessions and ChatGPT.
-- Keep detailed work results in the work session, not in the notification.
-- Use a persistent, model-free receiver rather than an LLM polling for work status.
-
-### How it works
+## How it works
 
 ```mermaid
 flowchart TD
-    A["Existing ChatGPT conversation"] -->|"Delegate via your configured workflow"| B["Paseo work agent"]
-    B -->|"Short status event"| C["Script Relay Provider (no model)"]
-    C --> D["PowerShell helper: queue + wake"]
-    D --> E["Codex CHAT-RELAY (uses model quota)"]
-    E -->|"Forward original status text"| A
+    A["Original ChatGPT conversation"]
+    subgraph OUT["Existing outbound path"]
+        B["pasear (MCP) or other configured tools"]
+        C["Paseo work agent (Claude Code, Codex, etc.)"]
+        B --> C
+    end
+    subgraph RET["Return path — this project"]
+        D["Script Relay Provider (no model calls)"]
+        E["PowerShell helper (queue + wake)"]
+        F["Codex CHAT-RELAY (uses model quota)"]
+        D --> E --> F
+    end
+    A -->|"Task request"| B
+    C -->|"Status notification"| D
+    F -->|"Forward original status text"| A
 ```
 
-For example, ask Claude Code through your existing Paseo workflow to complete
-a task. When the work agent finishes, it can send a short status notification
-through the relay, returning the notification to the original ChatGPT conversation.
-You can then review the status and decide what to do next without switching chats
-just to collect it.
+The Provider validates incoming notifications. The helper preserves the original
+text, deduplicates events, queues them in an existing Codex thread and requests
+Desktop wake. CHAT-RELAY verifies the destination and forwards the notification.
+Detailed work results stay in the work session.
 
-This project implements the **return notification path**, not the outbound task
-dispatcher or a full orchestration platform. The current integration uses Paseo;
-other orchestrators or applications may be able to reuse the helper, but those
-integrations are not validated. No particular reduction in total model usage is
-guaranteed.
-
-## Relay internals
-
-Experimental Windows relay for short work-status notifications:
-
-`remote sender → Paseo Script Relay (no model) → Codex CHAT-RELAY → originating ChatGPT chat`
-
-The Provider checks the header and character limit, calls a fixed PowerShell
-helper, and records the outcome. The helper preserves the complete received text,
-deduplicates events, queues it once in an existing Codex thread, and requests
-Desktop wake. The separate CHAT-RELAY validates the final destination and forwards
-the original text. Detailed reports remain in the original work session.
+This project supplies the return path, not the outbound dispatcher. Other
+orchestration platforms or applications may be able to reuse the helper, but
+those integrations have not been validated.
 
 ## Requirements
 
