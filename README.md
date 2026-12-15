@@ -10,6 +10,12 @@ and receive status notifications back in the original conversation.
 An experimental Windows integration for Paseo, with pasear (MCP) as an example
 of the existing outbound task delegation path.
 
+The goal is to keep the ChatGPT conversation that already knows your working context
+as your command center. In the tested setup, no direct external delivery path to
+that conversation was available, so a Codex thread serves as the return bridge.
+The notification is a trigger, not a full report: the original conversation can
+retrieve detailed results through its existing tools and decide what to do next.
+
 ## How it works
 
 ```mermaid
