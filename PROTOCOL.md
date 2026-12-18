@@ -1,4 +1,11 @@
-# RELAY v1: status events, not reports
+# RELAY v1 sender guide
+
+At assignment time record the receiving Paseo server and agent IDs, allowed
+task ID and final ChatGPT thread UUID. Send one event at a time to that
+Paseo receiver. Stop if unavailable. Never substitute a similar name.
+Replace all synthetic IDs below. In Preview no event is queued. In Send
+check the intermediate Codex destination against the approved installation.
+Only the final conversation history confirms receipt.
 
 This development version replaces the previous Korean-header format outright.
 There are no legacy aliases or automatic conversions. Keys and status values
@@ -20,9 +27,10 @@ invalid UUIDs and invalid status values are rejected before helper execution.
 event_id identifies one logical status event; use a fresh UUID for each transition.
 source_server and source_agent identify the original work agent to query for
 details, not the transport relay. They are data, not sender authentication.
-task_id correlates work; target_thread is the final ChatGPT UUID, which CHAT
-must validate against its approved destination list. Destination names are kept
-in local CHAT configuration and resolved from actual metadata, not the message.
+The Provider checks task_id and target_thread independently against
+script-relay-provider/routing.local.json on each event. target_thread is
+the final ChatGPT UUID. CHAT-RELAY forwards valid input directly to this UUID.
+Direct Codex input bypasses both Provider checks and helper deduplication.
 
 status: running | completed | failed | blocked | waiting_input | cancelled.
 action: none, or a short description of the required user action. This is data,

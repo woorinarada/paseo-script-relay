@@ -13,7 +13,7 @@ $archive=[IO.Compression.ZipFile]::OpenRead($zip)
 try {
     $names=@($archive.Entries.FullName)
     if($names | Where-Object {$_ -match '(?i)(^|[/\\])(node_modules|provider-state|relay-state)([/\\]|$)|\.backup-'}) {throw 'Runtime state leaked into bundle'}
-    foreach($required in @('Install-ScriptRelay.cmd','Install-ScriptRelay.ps1','CHAT-RELAY-SETUP.md','chat-relay/SKILL.md')) {
+    foreach($required in @('Install-ScriptRelay.cmd','Install-ScriptRelay.ps1','README.md','README.ko.md','LICENSE','THIRD-PARTY-NOTICES.md','PROTOCOL.md','DEVELOPMENT.md','chat-relay/SKILL.md')) {
         if($required -notin @($names.Replace('\','/'))) {throw "Missing release file: $required"}
     }
 } finally {$archive.Dispose()}
@@ -39,9 +39,9 @@ if($args -contains 'install') {@(@{id='script-relay-provider';path=$args[-1];sta
 throw 'Unexpected operation'
 '@ | Set-Content -LiteralPath $mock
 $entry=Join-Path $unpacked 'Install-ScriptRelay.ps1'
-& $entry -DestinationThreadId '11111111-1111-1111-1111-111111111111' -Mode Preview -MaxMessageCharacters 1800 -NonInteractive -PaseoCliPath $mock
+& $entry -Action Install -DestinationThreadId '11111111-1111-1111-1111-111111111111' -Mode Preview -MaxMessageCharacters 1800 -NonInteractive -PaseoCliPath $mock
 $provider=Get-Content -Raw -LiteralPath $providerPath | ConvertFrom-Json
 $pointer=Get-Content -Raw -LiteralPath (Join-Path $unpacked 'script-relay-provider\server\location.local.json') | ConvertFrom-Json
 if($provider.maxMessageCharacters -ne 1800 -or $pointer.configPath -ne $providerPath -or $provider.scriptPath -ne (Join-Path $unpacked 'notify-relay\scripts\Invoke-NotifyRelay.ps1')) {throw 'Extracted root entry failed'}
 if((Get-Content -LiteralPath (Join-Path $root 'calls.txt')) | Where-Object {$_ -match '\|(reload|remove|enable)\|'}) {throw 'Unexpected live lifecycle operation'}
-Write-Host "PASS: sanitized ZIP, complete root entry, Korean/space extraction, no node_modules dependency, relocated configs, mock install only. $root"
+Write-Host "PASS: sanitized ZIP, single provider entry, Korean/space extraction, no node_modules dependency, relocated configs, mock install only. $root"

@@ -9,6 +9,8 @@ function Copy-SourceTree([string]$Source,[string]$Destination) {
     foreach($entry in Get-ChildItem -LiteralPath $Source -Force) {
         if($entry.Name -in @('node_modules','relay-state','provider-state','.git','config.local.json','location.json')) {continue}
         if($entry.Name -match '\.local\.json$|\.backup-|\.registration-backup-|\.tmp-|\.zip$|^\.lock$') {continue}
+        if($entry.Name -match '^\.env(?:\.|$)|\.(?:log|tmp|pem|key|pfx|p12)$|^id_(?:rsa|ecdsa|ed25519|dsa)$') {continue}
+        if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint -and $entry.LinkType) {continue}
         if($entry.PSIsContainer) {
             if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {continue}
             Copy-SourceTree $entry.FullName (Join-Path $Destination $entry.Name)
@@ -16,7 +18,7 @@ function Copy-SourceTree([string]$Source,[string]$Destination) {
     }
 }
 foreach($name in @('notify-relay','script-relay-provider','chat-relay')) {Copy-SourceTree (Join-Path $PSScriptRoot $name) (Join-Path $stage $name)}
-foreach($name in @('Install-ScriptRelay.cmd','Install-ScriptRelay.ps1','Build-RelayBundle.ps1','README-RELAY.md','CHAT-RELAY-SETUP.md','README.md','README.ko.md','LICENSE','THIRD-PARTY-NOTICES.md','VALIDATION.md','Test-Relay.ps1','Reset-Relay.ps1','MANUAL-UPDATE.md','PROTOCOL.md','.gitignore','.gitattributes')) {Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage}
+foreach($name in @('Install-ScriptRelay.cmd','Install-ScriptRelay.ps1','README.md','README.ko.md','LICENSE','THIRD-PARTY-NOTICES.md','PROTOCOL.md','DEVELOPMENT.md','.gitignore','Test-Relay.ps1','Build-RelayBundle.ps1')) {Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage}
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $OutputPath -Force
 Write-Host "Bundle: $OutputPath"
 Write-Host "Staging: $stage"

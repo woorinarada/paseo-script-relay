@@ -170,8 +170,8 @@ test('helper nonzero, uncertain output, thrown failure and independent messages 
   await h.c.close();
 });
 
-test('sender guide example is a valid v1 notification',async()=>{
-  const guide=await readFile(new URL('../SENDER-GUIDE.md',import.meta.url),'utf8');
+test('protocol example is a valid v1 notification',async()=>{
+  const guide=await readFile(new URL('../../PROTOCOL.md',import.meta.url),'utf8');
   const example=/```text\r?\n([\s\S]*?)\r?\n```/.exec(guide)?.[1];
   assert.ok(example);assert.equal(validateNotification(example).valid,true);
 });
@@ -258,4 +258,19 @@ test('missing, malformed and simultaneously reopened native sessions are rejecte
   await assert.rejects(c.send({type:'session.open',requestId:'invalid',sessionId:'bad',config,history:'replay',persistence:{version:1,data:{sessionId:'../../escape'}}}),/Unsupported/);
   await assert.rejects(c.send({type:'session.open',requestId:'missing',sessionId:'missing',config,history:'replay',persistence:{version:1,data:{kind:'script-relay',sessionId:'11111111-1111-1111-1111-111111111111'}}}),/ENOENT/);
   await c.close();
+});
+test('live routes fail closed, match exact IDs and recover without reload',async()=>{
+ const {checkRoute}=await import('../server/routing.ts');
+ const file=join(await mkdtemp(join(tmpdir(),'route-')),'routing.local.json');
+ const fields={task_id:'DEMO-001',target_thread:'33333333-3333-4333-8333-333333333333'};
+ const check=()=>checkRoute(file,fields,'44444444-4444-4444-8444-444444444444');
+ assert.equal(await check(),'routing_unavailable');
+ await writeFile(file,'{');
+ assert.equal(await check(),'routing_invalid');
+ const save=(tasks:string[],ids:string[])=>writeFile(file,JSON.stringify({allowedTaskIds:tasks,approvedFinalDestinations:ids}));
+ await save(['DEMO'],[fields.target_thread]);assert.equal(await check(),'task_not_allowed');
+ await save([fields.task_id],[]);assert.equal(await check(),'destination_not_allowed');
+ await save([fields.task_id],[fields.target_thread]);assert.equal(await check(),null);
+ assert.equal(await checkRoute(file,fields,fields.target_thread),'relay_loop');
+ await save([],[]);assert.equal(await check(),'task_not_allowed');
 });

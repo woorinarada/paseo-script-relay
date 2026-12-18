@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { SessionStore, persistenceFor, type StoredSession } from './session-store.ts';
 import type { ProviderTimelineItem } from '@getpaseo/plugin/server/provider';
 import { validateNotification, HEADER } from './protocol.ts';
+import { checkRoute } from './routing.ts';
 import location from './location.local.json' with { type: 'json' };
 
 const supported = ['prompt.message','session.persistence','session.archive','session.unarchive'] as const;
@@ -25,7 +26,7 @@ export function createScriptProvider(
     async connect(request): Promise<ProviderConnection> {
       if (!request.versions.includes(1)) throw new Error('Provider protocol 1 required');
       const configPath=process.env.PASEO_SCRIPT_RELAY_CONFIG ?? location.configPath;
-      if (!runner && !configPath) throw new Error('Run the bundle root Install-ScriptRelay.cmd to initialize the local config path');
+      if (!runner && !configPath) throw new Error('Run Install-ScriptRelay.cmd at the package root to initialize the local config path');
       const config=runner ? undefined : await (loadedConfig ??= readConfig(configPath));
       const effectiveRunner=runner ?? createRunner(configPath,config);
       const limitExclusive=config?.maxMessageCharacters ?? testLimit;
@@ -123,6 +124,14 @@ export function createScriptProvider(
               if (!validation.valid) {
                 await report({outcome:validation.reason==='missing_or_invalid_header'?'ignored':'rejected',reason:validation.reason,characterCount,expectedHeader:HEADER,queue:'not_attempted'});
                 return;
+              }
+              if (config) {
+                const reason=await checkRoute(join(dirname(configPath),'routing.local.json'),validation.fields,config.destinationThreadId);
+                if (reason) {
+                  await report({outcome:'rejected',reason,characterCount,queue:'not_attempted'});
+                  return;
+                }
+                controller.signal.throwIfAborted();
               }
               const result=await effectiveRunner(text,controller.signal,s.config.env);
               const prior=result.result?.previous as Record<string,unknown> | undefined;
