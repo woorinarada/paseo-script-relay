@@ -1,0 +1,47 @@
+codex.exe : Reading additional input from stdin...
+위치 줄:2 문자:228
++ ... codex.exe'; & $exe exec --ephemeral --dangerously-bypass-hook-trust - ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Reading additional input from stdin...:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+OpenAI Codex v0.167.0-alpha.3.2
+--------
+workdir: <POC_DIR>
+model: gpt-6.1-sol
+provider: openai
+approval: never
+sandbox: read-only
+reasoning effort: none
+reasoning summaries: none
+session id: <SESSION_ID>
+--------
+user
+POC 정상 입력: 합성 데이터 12345를 확인하고 짧게 종료
+<TIME> ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket st
+age=Unknown
+warning: `--dangerously-bypass-hook-trust` is enabled. Enabled hooks may run without review for this invocation.   (x2)
+warning: Code Mode is unavailable because failed to spawn code-mode host <USER_HOME>\.codex\.sandbox-bin\codex-co
+de-mode-host.exe: host executable was not found. Code mode will fail closed; enable `features.code_mode_host` and insta
+ll `codex-code-mode-host`.
+hook: UserPromptSubmit
+hook: UserPromptSubmit Completed
+<TIME> ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket st
+age=Unknown
+<TIME> ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket st
+age=Unknown
+ERROR: Reconnecting... 2/5
+<TIME> ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket st
+age=Unknown
+ERROR: Reconnecting... 3/5
+<TIME> ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket st
+age=Unknown
+ERROR: Reconnecting... 4/5
+<TIME> ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket st
+age=Unknown
+ERROR: Reconnecting... 5/5
+<TIME> ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket st
+age=Unknown
+warning: Falling back from WebSockets to HTTPS transport. stream disconnected before completion: 액세스 권한에 의해 숨겨진 소켓에 액세스
+를 시도했습니다. (os error 10013)
+ERROR: Reconnecting... waiting for network   (x38)

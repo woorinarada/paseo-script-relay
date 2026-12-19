@@ -1,0 +1,1002 @@
+diff --git a/script-relay-provider/server/approval.ts b/script-relay-provider/server/approval.ts
+new file mode 100644
+index 0000000..7f22c6f
+--- /dev/null
++++ b/script-relay-provider/server/approval.ts
+@@ -0,0 +1,391 @@
++// PoC (isolated copy only): user-approved registration of unregistered task_id / target_thread.
++// Nothing here sends anything. It persists pending records, asks through `session.permission`,
++// updates routing.local.json only for the exact approved values, and hands the original text back
++// to the caller exactly once. The caller owns the runner.
++import { createHash, randomUUID } from 'node:crypto';
++import { mkdir, readFile, readdir, rename, stat, unlink, writeFile, open } from 'node:fs/promises';
++import { dirname, join } from 'node:path';
++import type { ProviderEvent, ProviderPermissionAction, ProviderPermissionResponse } from '@getpaseo/plugin/server/provider';
++import { readRouting } from './routing.ts';
++
++const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
++// Strict allowlist for a task_id that may ever be written to the allowlist. No wildcard, whitespace or control characters.
++const approvableTask = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
++const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
++
++// ---------------------------------------------------------------- locking / atomic write
++const memoryQueues = new Map<string, Promise<void>>();
++/** In-process FIFO plus a cross-process lock file (O_EXCL). Never steals a lock younger than staleMs. */
++export async function withLock<T>(lockPath: string, fn: () => Promise<T>, opts: { staleMs?: number; timeoutMs?: number } = {}): Promise<T> {
++  const staleMs = opts.staleMs ?? 30_000, timeoutMs = opts.timeoutMs ?? 5_000;
++  const previous = memoryQueues.get(lockPath) ?? Promise.resolve();
++  let release!: () => void;
++  const gate = new Promise<void>(r => { release = r; });
++  memoryQueues.set(lockPath, previous.then(() => gate));
++  await previous;
++  try {
++    await mkdir(dirname(lockPath), { recursive: true });
++    const deadline = Date.now() + timeoutMs;
++    for (;;) {
++      try {
++        const handle = await open(lockPath, 'wx');
++        await handle.writeFile(`${process.pid} ${Date.now()}`); await handle.close();
++        break;
++      } catch (e) {
++        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
++        const age = await stat(lockPath).then(s => Date.now() - s.mtimeMs, () => 0);
++        if (age > staleMs) { await unlink(lockPath).catch(() => {}); continue; }
++        if (Date.now() > deadline) throw new Error('lock_timeout');
++        await sleep(15);
++      }
++    }
++    try { return await fn(); } finally { await unlink(lockPath).catch(() => {}); }
++  } finally { release(); }
++}
++
++async function atomicWrite(path: string, content: string) {
++  const temp = `${path}.tmp-${randomUUID()}`;
++  try {
++    await writeFile(temp, content, { encoding: 'utf8', flag: 'wx' });
++    for (let attempt = 0; ; attempt++) {
++      try { await rename(temp, path); return; }
++      catch (e) { if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e; await sleep(20 * (attempt + 1)); }
++    }
++  } finally { await unlink(temp).catch(() => {}); }
++}
++
++/** Adds exactly the given values; preserves all existing entries and unknown keys; writes UTF-8 without BOM. */
++export async function updateRouting(path: string, add: { task?: string; target?: string }): Promise<{ addedTask: boolean; addedTarget: boolean }> {
++  if (add.task !== undefined && !approvableTask.test(add.task)) throw new Error('task_id_not_approvable');
++  if (add.target !== undefined && !uuid.test(add.target)) throw new Error('target_not_uuid');
++  return withLock(`${path}.lock`, async () => {
++    const current = await readRouting(path);
++    if (!current.ok) throw new Error(current.reason);
++    const tasks = [...current.tasks], ids = [...current.ids];
++    let addedTask = false, addedTarget = false;
++    if (add.task !== undefined && !tasks.includes(add.task)) { tasks.push(add.task); addedTask = true; }
++    if (add.target !== undefined && !ids.some(i => i.toLowerCase() === add.target!.toLowerCase())) { ids.push(add.target); addedTarget = true; }
++    if (addedTask || addedTarget) await atomicWrite(path, JSON.stringify({ ...current.extra, allowedTaskIds: tasks, approvedFinalDestinations: ids }, null, 2) + '\n');
++    return { addedTask, addedTarget };
++  });
++}
++
++// ---------------------------------------------------------------- records
++export type ApprovalState = 'pending' | 'applying' | 'dispatching' | 'processed' | 'uncertain' | 'failed' | 'denied' | 'expired';
++export interface Item { value: string; needed: boolean; decision: 'none' | 'approved' }
++export interface SenderInfo {
++  claimedSourceServer: string; claimedSourceAgent: string;
++  /** Attributes of a trailing <paseo-message .../> element, if any. Text in the message: NOT authentication. */
++  trailer: Record<string, string> | null;
++  trailerAgentMatchesClaim: boolean | null;
++  authenticated: false;
++}
++export interface PendingRecord {
++  version: 1; eventId: string; bodyHash: string;
++  rawText: string;                      // byte-for-byte as received
++  fields: Record<string, string>;
++  sender: SenderInfo;
++  sessionId: string | null;             // Paseo runtime session that was asked (ephemeral)
++  nativeSessionId: string | null;
++  receivedAt: number; expiresAt: number;
++  state: ApprovalState; round: number; permissionId: string;
++  task: Item; target: Item;
++  history: { at: number; state: string; note?: string }[];
++  result?: unknown;
++}
++export const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
++export const permissionIdFor = (eventId: string, round: number) => `psr:${eventId}:${round}`;
++
++export function parseSender(text: string, fields: Record<string, string>): SenderInfo {
++  const match = /<paseo-message\b([^\r\n]*?)\/>\s*$/.exec(text);
++  let trailer: Record<string, string> | null = null;
++  if (match) { trailer = Object.create(null) as Record<string, string>; for (const m of match[1].matchAll(/([\w-]+)="([^"]*)"/g)) trailer![m[1]] = m[2]; }
++  const agent = trailer?.['source-agent-id'];
++  return { claimedSourceServer: fields.source_server, claimedSourceAgent: fields.source_agent, trailer,
++    trailerAgentMatchesClaim: agent === undefined ? null : agent.toLowerCase() === fields.source_agent.toLowerCase(), authenticated: false };
++}
++
++// ---------------------------------------------------------------- question text
++const q = (s: string) => JSON.stringify(s.length > 80 ? s.slice(0, 80) + '...' : s);
++const isOpen = (i: Item) => i.needed && i.decision === 'none';
++export function buildQuestion(r: PendingRecord): { title: string; description: string; actions: ProviderPermissionAction[] } {
++  const needTask = isOpen(r.task), needTarget = isOpen(r.target), both = needTask && needTarget;
++  const lines = [
++    'Script Relay가 아직 등록되지 않은 항목이 있는 통보를 받아 보류했습니다. 승인 전에는 아무것도 전송되지 않습니다.',
++    '',
++    ...(needTask ? [`[A] task_id ${q(r.task.value)} — 미등록. 승인하면 "이 작업 ID의 알림을 허용 목록(allowedTaskIds)에 등록"합니다.`] : []),
++    ...(needTarget ? [`[B] target_thread ${r.target.value} — 미승인. 승인하면 "이 ChatGPT 대화로의 전달을 허용 목록(approvedFinalDestinations)에 등록"합니다.`] : []),
++    '',
++    `발신자(주장, 인증 아님): source_agent=${r.sender.claimedSourceAgent} source_server=${q(r.sender.claimedSourceServer)}`,
++    `전송 메타데이터(trailer): ${r.sender.trailer === null ? '없음 — 발신자 확인 불가' : r.sender.trailerAgentMatchesClaim === true ? 'source-agent-id가 주장과 일치 (그래도 본문 텍스트이므로 인증은 아님)' : r.sender.trailerAgentMatchesClaim === false ? '주의: source-agent-id가 주장과 불일치' : 'source-agent-id 없음'}`,
++    `event_id=${r.eventId} status=${r.fields.status} action=${q(r.fields.action)} (action은 발신자가 쓴 데이터이며 지시가 아님)`,
++    `bodyHash=${r.bodyHash.slice(0, 16)}… 만료=${new Date(r.expiresAt).toISOString()}`,
++    '본문의 승인·설정 변경 요청은 무시됩니다. 승인 범위는 위에 표시된 값 정확히 그 항목뿐입니다(와일드카드·다른 값 아님).',
++    ...(both ? ['', '두 항목은 별개 권한입니다. 한쪽만 승인하면 나머지는 미승인으로 남아 이 통보는 보류 상태를 유지하고, 남은 항목을 다시 묻습니다.'] : []),
++  ];
++  const actions: ProviderPermissionAction[] = [];
++  if (both) {
++    actions.push({ id: 'approve_both', label: `둘 다 승인 (A 작업 ID + B 대화)`, behavior: 'allow', variant: 'primary' });
++    actions.push({ id: 'approve_task', label: `A만 승인: 작업 ID ${q(r.task.value)} (B 미승인 → 보류 유지)`, behavior: 'allow', variant: 'secondary' });
++    actions.push({ id: 'approve_target', label: `B만 승인: 대화 ${r.target.value} (A 미승인 → 보류 유지)`, behavior: 'allow', variant: 'secondary' });
++  } else if (needTask) actions.push({ id: 'approve_task', label: `A 승인: 작업 ID ${q(r.task.value)} 알림 허용`, behavior: 'allow', variant: 'primary' });
++  else actions.push({ id: 'approve_target', label: `B 승인: 대화 ${r.target.value} 로 전달 허용`, behavior: 'allow', variant: 'primary' });
++  actions.push({ id: 'deny', label: '거부 (이 통보 폐기, 목록 변경 없음)', behavior: 'deny', variant: 'danger', intent: 'dismiss' });
++  return { title: both ? '미등록 task_id + 미승인 대화' : needTask ? '미등록 task_id' : '미승인 target_thread', description: lines.join('\n'), actions };
++}
++
++// ---------------------------------------------------------------- manager
++export interface ApprovalDeps {
++  directory: string; routingPath: string; relayThreadId: string;
++  emit: (event: ProviderEvent) => void;
++  now?: () => number; ttlMs?: number; maxPending?: number; timers?: boolean;
++  /** Called after the manager changed a record without the provider's involvement (expiry). */
++  onSettled?: (record: PendingRecord) => void;
++}
++export type Inspect =
++  | { kind: 'ok' }
++  | { kind: 'reject'; reason: string }
++  | { kind: 'approval'; needTask: boolean; needTarget: boolean };
++export type SubmitResult =
++  | { kind: 'created'; record: PendingRecord }
++  | { kind: 'duplicate'; record: PendingRecord }
++  | { kind: 'conflict'; record: PendingRecord }
++  | { kind: 'full' };
++export type RespondResult =
++  | { kind: 'ignored'; reason: string }
++  | { kind: 'denied' | 'expired' | 'failed'; record: PendingRecord; reason?: string }
++  | { kind: 'partial'; record: PendingRecord }
++  | { kind: 'ready'; record: PendingRecord };
++export type WaitOutcome = 'approved' | 'denied' | 'expired' | 'failed' | 'aborted';
++
++export class ApprovalManager {
++  private readonly d: ApprovalDeps;
++  private readonly asked = new Set<string>();           // permission ids already asked in this process
++  private readonly timers = new Map<string, NodeJS.Timeout>();
++  private readonly waiters = new Map<string, (o: WaitOutcome) => void>();
++  private closed = false;
++  constructor(deps: ApprovalDeps) { this.d = deps; }
++  private now() { return (this.d.now ?? Date.now)(); }
++  private file(eventId: string) { return join(this.d.directory, `${eventId.toLowerCase()}.json`); }
++  private locked<T>(fn: () => Promise<T>) { return withLock(join(this.d.directory, 'approvals.lock'), fn); }
++
++  private async load(eventId: string): Promise<PendingRecord | undefined> {
++    const path = this.file(eventId);
++    let parsed: PendingRecord;
++    try { parsed = JSON.parse(await readFile(path, 'utf8')); } catch (e) {
++      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
++      await rename(path, `${path}.corrupt-${Date.now()}`).catch(() => {}); return undefined;
++    }
++    if (parsed.version !== 1 || sha256(parsed.rawText) !== parsed.bodyHash || !uuid.test(parsed.eventId)) {
++      await rename(path, `${path}.corrupt-${Date.now()}`).catch(() => {}); return undefined;   // tampered/corrupt: quarantine, never act on it
++    }
++    return parsed;
++  }
++  private async save(r: PendingRecord, state?: ApprovalState, note?: string) {
++    if (state) { r.state = state; r.history.push({ at: this.now(), state, ...(note ? { note } : {}) }); }
++    await mkdir(this.d.directory, { recursive: true });
++    await atomicWrite(this.file(r.eventId), JSON.stringify(r));
++  }
++  private async all(): Promise<PendingRecord[]> {
++    await mkdir(this.d.directory, { recursive: true });
++    const out: PendingRecord[] = [];
++    for (const name of await readdir(this.d.directory)) {
++      if (!/^[0-9a-f-]{36}\.json$/.test(name)) continue;
++      const r = await this.load(name.slice(0, -5)); if (r) out.push(r);
++    }
++    return out;
++  }
++  async get(eventId: string) { return this.load(eventId); }
++
++  // ---- classification (read only)
++  async inspect(fields: Record<string, string>): Promise<Inspect> {
++    const routing = await readRouting(this.d.routingPath);
++    if (!routing.ok) return { kind: 'reject', reason: routing.reason };           // fail closed: no pending without a valid list
++    if (fields.target_thread.toLowerCase() === this.d.relayThreadId.toLowerCase()) return { kind: 'reject', reason: 'relay_loop' };
++    const needTask = !routing.tasks.includes(fields.task_id);
++    const needTarget = !routing.ids.some(i => i.toLowerCase() === fields.target_thread.toLowerCase());
++    if (!needTask && !needTarget) return { kind: 'ok' };
++    if (needTask && !approvableTask.test(fields.task_id)) return { kind: 'reject', reason: 'task_id_not_approvable' };
++    return { kind: 'approval', needTask, needTarget };
++  }
++
++  // ---- create / dedupe
++  async submit(args: { sessionId: string; nativeSessionId: string | null; text: string; fields: Record<string, string>; needTask: boolean; needTarget: boolean }): Promise<SubmitResult> {
++    const eventId = args.fields.event_id.toLowerCase();
++    const bodyHash = sha256(args.text);
++    const result = await this.locked<SubmitResult>(async () => {
++      const existing = await this.load(eventId);
++      if (existing) return existing.bodyHash === bodyHash ? { kind: 'duplicate', record: existing } : { kind: 'conflict', record: existing };
++      const open = (await this.all()).filter(r => r.state === 'pending' || r.state === 'applying').length;
++      if (open >= (this.d.maxPending ?? 20)) return { kind: 'full' };
++      const t = this.now();
++      const record: PendingRecord = {
++        version: 1, eventId, bodyHash, rawText: args.text, fields: { ...args.fields },
++        sender: parseSender(args.text, args.fields), sessionId: args.sessionId, nativeSessionId: args.nativeSessionId,
++        receivedAt: t, expiresAt: t + (this.d.ttlMs ?? 86_400_000), state: 'pending', round: 1, permissionId: permissionIdFor(eventId, 1),
++        task: { value: args.fields.task_id, needed: args.needTask, decision: 'none' },
++        target: { value: args.fields.target_thread, needed: args.needTarget, decision: 'none' },
++        history: [{ at: t, state: 'pending', note: 'created' }],
++      };
++      await this.save(record);
++      return { kind: 'created', record };
++    });
++    if (result.kind === 'created') { this.ask(result.record); this.arm(result.record); }
++    return result;
++  }
++
++  // ---- question / timers
++  private ask(r: PendingRecord) {
++    if (this.closed || r.state !== 'pending' || !r.sessionId || this.asked.has(r.permissionId)) return;
++    this.asked.add(r.permissionId);                                              // never ask the same question twice per process
++    const { title, description, actions } = buildQuestion(r);
++    this.d.emit({ type: 'session.permission', sessionId: r.sessionId, request: {
++      id: r.permissionId, name: 'script-relay.register', kind: 'other', title, description, actions,
++      input: { event_id: r.eventId, task_id: r.task.value, target_thread: r.target.value, needTask: isOpen(r.task), needTarget: isOpen(r.target) },
++      metadata: { eventId: r.eventId, bodyHash: r.bodyHash, round: r.round, expiresAt: r.expiresAt } } });
++  }
++  private resolved(r: PendingRecord, permissionId = r.permissionId) {
++    if (r.sessionId && !this.closed) this.d.emit({ type: 'session.permission_resolved', sessionId: r.sessionId, permissionId });
++  }
++  private arm(r: PendingRecord) {
++    if (this.d.timers === false || this.closed) return;
++    clearTimeout(this.timers.get(r.eventId));
++    const t = setTimeout(() => { void this.sweep(); }, Math.max(0, r.expiresAt - this.now()) + 5);
++    t.unref(); this.timers.set(r.eventId, t);
++  }
++  /** Expire overdue pending records. Safe to call at any time. */
++  async sweep(): Promise<PendingRecord[]> {
++    const expired = await this.locked(async () => {
++      const out: PendingRecord[] = [];
++      for (const r of await this.all()) if (r.state === 'pending' && this.now() >= r.expiresAt) { await this.save(r, 'expired', 'ttl'); out.push(r); }
++      return out;
++    });
++    for (const r of expired) { this.resolved(r); this.release(r.eventId, 'expired'); this.d.onSettled?.(r); }
++    return expired;
++  }
++
++  /** Startup: dispatching -> uncertain (never resend); applying -> pending (nothing was sent); expire overdue. */
++  async recover(): Promise<void> {
++    await this.locked(async () => {
++      for (const r of await this.all()) {
++        if (r.state === 'dispatching') await this.save(r, 'uncertain', 'provider restarted during dispatch; no automatic retry');
++        else if (r.state === 'applying') { r.round++; r.permissionId = permissionIdFor(r.eventId, r.round); r.sessionId = null; await this.save(r, 'pending', 'recovered from applying'); }
++        else if (r.state === 'pending') { r.sessionId = null; await this.save(r); }
++      }
++    });
++    await this.sweep();
++  }
++  /** A session opened: ask (once per process) every still-pending record that has no live session. */
++  async adopt(sessionId: string, nativeSessionId: string | null): Promise<PendingRecord[]> {
++    const adopted = await this.locked(async () => {
++      const out: PendingRecord[] = [];
++      for (const r of await this.all()) {
++        if (r.state !== 'pending' || r.sessionId) continue;
++        r.sessionId = sessionId; r.nativeSessionId = nativeSessionId; await this.save(r, undefined); out.push(r);
++      }
++      return out;
++    });
++    for (const r of adopted) { this.ask(r); this.arm(r); }
++    return adopted;
++  }
++  /** Session closed: pending records stay pending but lose their (now dead) session binding. */
++  async unbind(sessionId: string) {
++    await this.locked(async () => { for (const r of await this.all()) if (r.state === 'pending' && r.sessionId === sessionId) { r.sessionId = null; await this.save(r); } });
++  }
++
++  // ---- response (idempotent, serialized)
++  async respond(sessionId: string, permissionId: string, response: ProviderPermissionResponse): Promise<RespondResult> {
++    const m = /^psr:([0-9a-f-]{36}):(\d+)$/.exec(permissionId);
++    if (!m) return { kind: 'ignored', reason: 'unknown_permission' };
++    const decision = await this.locked<RespondResult | { kind: 'go'; record: PendingRecord; action: string }>(async () => {
++      const r = await this.load(m[1]);
++      if (!r || r.permissionId !== permissionId) return { kind: 'ignored', reason: r ? 'stale_permission_id' : 'unknown_permission' };
++      if (r.state !== 'pending') return { kind: 'ignored', reason: `already_${r.state}` };   // late or duplicate answer
++      if (r.sessionId !== sessionId) return { kind: 'ignored', reason: 'session_mismatch' };
++      if (this.now() >= r.expiresAt) { await this.save(r, 'expired', 'ttl at response'); return { kind: 'expired', record: r }; }
++      const offered = buildQuestion(r).actions;
++      const picked = response.selectedActionId === undefined ? undefined : offered.find(a => a.id === response.selectedActionId);
++      if (response.behavior === 'deny') {
++        if (response.selectedActionId !== undefined && picked?.behavior !== 'deny') return { kind: 'ignored', reason: 'action_behavior_mismatch' };
++        await this.save(r, 'denied', 'user denied'); return { kind: 'denied', record: r };
++      }
++      // allow: only an explicitly offered allow-action counts. A bare "allow" is never an approval of anything.
++      if (!picked || picked.behavior !== 'allow') return { kind: 'ignored', reason: 'allow_without_valid_action' };
++      await this.save(r, 'applying', `action=${picked.id}`);                             // single-flight: later answers see 'applying'
++      return { kind: 'go', record: r, action: picked.id };
++    });
++    if (decision.kind !== 'go') {
++      if (decision.kind === 'denied' || decision.kind === 'expired') { this.resolved(decision.record); this.release(decision.record.eventId, decision.kind); }
++      return decision;
++    }
++    const { record, action } = decision;
++    // Scope comes ONLY from the stored record and the selected action id; updatedInput/updatedPermissions are ignored.
++    const wantTask = record.task.needed && record.task.decision === 'none' && (action === 'approve_both' || action === 'approve_task');
++    const wantTarget = record.target.needed && record.target.decision === 'none' && (action === 'approve_both' || action === 'approve_target');
++    try {
++      await updateRouting(this.d.routingPath, { ...(wantTask ? { task: record.task.value } : {}), ...(wantTarget ? { target: record.target.value } : {}) });
++    } catch (e) {
++      const failed = await this.locked(async () => { const r = (await this.load(record.eventId))!; await this.save(r, 'failed', `routing_update_failed: ${String(e)}`); return r; });
++      this.resolved(failed); this.release(failed.eventId, 'failed');
++      return { kind: 'failed', record: failed, reason: 'routing_update_failed' };
++    }
++    const next = await this.locked<RespondResult>(async () => {
++      const r = (await this.load(record.eventId))!;
++      if (wantTask) r.task.decision = 'approved';
++      if (wantTarget) r.target.decision = 'approved';
++      // Re-read the live list: an item registered meanwhile (by another event) no longer needs a question.
++      const live = await readRouting(this.d.routingPath);
++      if (live.ok) {
++        if (r.task.needed && r.task.decision === 'none' && live.tasks.includes(r.task.value)) r.task.decision = 'approved';
++        if (r.target.needed && r.target.decision === 'none' && live.ids.some(i => i.toLowerCase() === r.target.value.toLowerCase())) r.target.decision = 'approved';
++      }
++      const remaining = (r.task.needed && r.task.decision === 'none') || (r.target.needed && r.target.decision === 'none');
++      if (!remaining) { await this.save(r, undefined); this.resolved(r); return { kind: 'ready', record: r }; }   // question withdrawn from the UI   // stays 'applying' until beginDispatch
++      const old = r.permissionId;
++      r.round++; r.permissionId = permissionIdFor(r.eventId, r.round);
++      await this.save(r, 'pending', `partial approval (${action}); remaining item still unapproved`);
++      this.resolved(r, old);
++      return { kind: 'partial', record: r };
++    });
++    if (next.kind === 'partial') { this.ask(next.record); }
++    return next;
++  }
++
++  // ---- dispatch bookkeeping (the caller runs the runner between these two calls)
++  /** Persist 'dispatching' BEFORE the runner is called. Returns undefined unless this call won the single transition. */
++  async beginDispatch(eventId: string): Promise<PendingRecord | undefined> {
++    return this.locked(async () => {
++      const r = await this.load(eventId);
++      if (!r || r.state !== 'applying') return undefined;
++      await this.save(r, 'dispatching', 'runner about to be called (at most once)');
++      return r;
++    });
++  }
++  async finish(eventId: string, state: 'processed' | 'uncertain' | 'failed', result: unknown, note?: string) {
++    return this.locked(async () => {
++      const r = await this.load(eventId); if (!r) return undefined;
++      r.result = result; await this.save(r, state, note); return r;
++    });
++  }
++
++  // ---- hold-mode (variant B) waiting
++  waitFor(eventId: string, signal: AbortSignal): Promise<WaitOutcome> {
++    return new Promise(resolve => {
++      const done = (o: WaitOutcome) => { signal.removeEventListener('abort', onAbort); this.waiters.delete(eventId); resolve(o); };
++      const onAbort = () => done('aborted');
++      this.waiters.set(eventId, done);
++      if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true });
++    });
++  }
++  hasWaiter(eventId: string) { return this.waiters.has(eventId); }
++  release(eventId: string, outcome: WaitOutcome) { this.waiters.get(eventId)?.(outcome); }
++
++  async close() {
++    this.closed = true;
++    for (const t of this.timers.values()) clearTimeout(t);
++    this.timers.clear();
++    for (const id of [...this.waiters.keys()]) this.release(id, 'aborted');
++  }
++  /** Test/diagnostic helper. */
++  async list() { return this.all(); }
++}
+diff --git a/script-relay-provider/server/provider.ts b/script-relay-provider/server/provider.ts
+index 379b5a6..8cd37c2 100644
+--- a/script-relay-provider/server/provider.ts
++++ b/script-relay-provider/server/provider.ts
+@@ -7,17 +7,24 @@ import { SessionStore, persistenceFor, type StoredSession } from './session-stor
+ import type { ProviderTimelineItem } from '@getpaseo/plugin/server/provider';
+ import { validateNotification, HEADER } from './protocol.ts';
+ import { checkRoute } from './routing.ts';
++import { ApprovalManager, sha256, type PendingRecord } from './approval.ts';
+ import location from './location.local.json' with { type: 'json' };
+ 
+ const supported = ['prompt.message','session.persistence','session.archive','session.unarchive'] as const;
+ const modes = [{id:'script', label:'Local script (no model)', permissionTier:'dangerous' as const, isUnattended:true}];
+ 
++/** PoC: user-approval policy for unregistered task_id / target_thread. Absent = original immediate rejection. */
++export interface ApprovalOptions { routingPath:string; relayThreadId:string; directory:string; ttlMs?:number; maxPending?:number;
++  /** 'detach' (variant A, default): turn ends at once, answer handled later. 'hold' (variant B): turn and tail stay open until answered. */
++  mode?:'detach'|'hold'; now?:()=>number; timers?:boolean }
++
+ interface Session { config: ProviderSessionConfig; jobs: Map<string, AbortController>; record?:StoredSession; storageFault?:string }
+ 
+ export function createScriptProvider(
+   runner?: Runner,
+   testLimit: number = DEFAULT_MESSAGE_LIMIT,
+   sessionStateDirectory?:string,
++  approvalOptions?:ApprovalOptions,
+ ): ProviderRegistration {
+   let loadedConfig: ReturnType<typeof readConfig> | undefined;
+   const activeNativeSessions=new Set<string>();
+@@ -31,11 +38,22 @@ export function createScriptProvider(
+       const effectiveRunner=runner ?? createRunner(configPath,config);
+       const limitExclusive=config?.maxMessageCharacters ?? testLimit;
+       const store=new SessionStore(sessionStateDirectory ?? join(dirname(configPath),'provider-state'));
+-      const capabilities = negotiateProviderCapabilities(request.capabilities, supported);
++      const effectiveApproval:ApprovalOptions|undefined=approvalOptions ?? (config?.approval?.enabled ? {
++        routingPath:join(dirname(configPath),'routing.local.json'),relayThreadId:config.destinationThreadId,directory:join(dirname(configPath),'provider-state','approvals'),
++        ttlMs:config.approval.ttlMs,mode:config.approval.mode} : undefined);
++      const capabilities = negotiateProviderCapabilities(request.capabilities, effectiveApproval ? [...supported,'permission' as const] : supported);
+       const listeners = new Set<(event:ProviderEvent)=>void>();
+       const sessions = new Map<string,Session>();
+       const pending = new Set<Promise<void>>();
+       let tail = Promise.resolve(); let closed = false;
++      // Approval needs the negotiated 'permission' capability; without it the original immediate rejection applies.
++      const approvals=effectiveApproval && capabilities.includes('permission') ? new ApprovalManager({directory:effectiveApproval.directory,routingPath:effectiveApproval.routingPath,
++        relayThreadId:effectiveApproval.relayThreadId,emit:e=>emit(e),now:effectiveApproval.now,ttlMs:effectiveApproval.ttlMs,maxPending:effectiveApproval.maxPending,timers:effectiveApproval.timers,
++        onSettled:r=>{const s=r.sessionId?sessions.get(r.sessionId):undefined;if(s&&r.sessionId)void notice(s,r.sessionId,r,{outcome:'expired',reason:'approval_ttl',queue:'not_attempted'});}}) : undefined;
++      const holdMode=effectiveApproval?.mode==='hold';
++      const routing=config ? {path:join(dirname(configPath),'routing.local.json'),relay:config.destinationThreadId}
++        : effectiveApproval ? {path:effectiveApproval.routingPath,relay:effectiveApproval.relayThreadId} : undefined;
++      if(approvals)await approvals.recover();
+       const emit = (e:ProviderEvent) => { if (!closed) for (const l of listeners) l(e); };
+       const waitSession = async (s:Session) => { for (const c of s.jobs.values()) c.abort(); await Promise.allSettled([...pending]); };
+       const release=(s:Session)=>{if(s.record)activeNativeSessions.delete(s.record.id);};
+@@ -47,10 +65,59 @@ export function createScriptProvider(
+         }
+         emit({type:'timeline.item',sessionId,item});
+       };
++      /** Timeline note without a turn (approval bookkeeping). Storage failure never triggers any resend. */
++      const notice=async(s:Session,sessionId:string,r:PendingRecord,value:Record<string,unknown>)=>{
++        const item:ProviderTimelineItem={type:'assistant_message',id:`approval:${r.eventId}:${r.round}:${String(value.outcome)}`,text:JSON.stringify({eventId:r.eventId,...value},null,2)};
++        try{await append(s,item,sessionId);}catch{emit({type:'timeline.item',sessionId,item});}
++      };
++      const turnReporter=(s:Session,sessionId:string,turnId:string,controller:AbortController)=>async(value:Record<string,unknown>)=>{
++        const item:ProviderTimelineItem={type:'assistant_message',id:`result:${turnId}`,text:JSON.stringify(value,null,2)};
++        try {await append(s,item,sessionId);}
++        catch(e){
++          // A post-execution storage failure must not trigger a resend.
++          emit({type:'timeline.item',sessionId,item:{...item,text:JSON.stringify({outcome:'uncertain',reason:'session_record_failed',retry:'manual_review_only',error:String(e),executionResult:value},null,2)}});
++        }
++        emit({type:'session.turn',sessionId,turnId,state:controller.signal.aborted?'canceled':'completed'});
++      };
++      /** Approved event -> re-check route -> persist 'dispatching' -> runner exactly once. Never retried. */
++      const runApproved=async(s:Session,eventId:string,signal:AbortSignal):Promise<Record<string,unknown>>=>{
++        if(!approvals||!routing)return {outcome:'failed',reason:'approval_unavailable',queue:'not_attempted'};
++        const before=await approvals.get(eventId);
++        if(!before||before.state!=='applying')return {outcome:'ignored',reason:'not_dispatchable',state:before?.state,queue:'not_attempted'};
++        const reason=await checkRoute(routing.path,before.fields,routing.relay);   // approval does not bypass routing
++        if(reason){await approvals.finish(eventId,'failed',{reason:`route_recheck_${reason}`});return {outcome:'rejected',reason:`route_recheck_${reason}`,queue:'not_attempted'};}
++        const rec=await approvals.beginDispatch(eventId);
++        if(!rec)return {outcome:'ignored',reason:'already_dispatched',queue:'not_attempted'};
++        try{
++          signal.throwIfAborted();
++          const result=await effectiveRunner(rec.rawText,signal,s.config.env);
++          const prior=result.result?.previous as Record<string,unknown>|undefined,status=result.result?.status;
++          const uncertain=!!result.error||status==='uncertain'||(status==='duplicate'&&prior?.status==='uncertain')||(result.exitCode===0&&!['preview','queued','duplicate'].includes(String(status)));
++          const outcome=uncertain?'uncertain':result.exitCode!==0?'failed':'processed';
++          await approvals.finish(eventId,outcome,result);
++          return {...result,outcome,approved:true,characterCount:Array.from(rec.rawText).length};
++        }catch(e){
++          await approvals.finish(eventId,'uncertain',{error:String(e)},'helper threw; outcome unknown; no automatic retry');
++          return {outcome:'uncertain',reason:'helper_exception',error:String(e),retry:'manual_review_only'};
++        }
++      };
++      /** Variant A: the approved dispatch is its own turn, serialized behind the same tail as every other event. */
++      const enqueueDispatch=(s:Session,sessionId:string,eventId:string)=>{
++        const turnId=randomUUID(),controller=new AbortController();s.jobs.set(turnId,controller);
++        const job=tail.then(async()=>{
++          emit({type:'session.turn',sessionId,turnId,state:'started'});
++          const report=turnReporter(s,sessionId,turnId,controller);
++          try{await report({eventId,...await runApproved(s,eventId,controller.signal)});}
++          catch(e){await report({eventId,outcome:'failed',reason:'dispatch_exception',error:String(e)});}
++          finally{s.jobs.delete(turnId);}
++        });
++        tail=job.catch(()=>{});pending.add(job);void job.finally(()=>pending.delete(job));
++      };
+       return {
+         version:1, capabilities,
+         onEvent(listener) { listeners.add(listener); return () => {listeners.delete(listener);}; },
+         async close() {
++          await approvals?.close();
+           for (const s of sessions.values()) for (const c of s.jobs.values()) c.abort();
+           await Promise.allSettled([...pending]); for(const s of sessions.values())release(s); closed=true; sessions.clear(); listeners.clear();
+         },
+@@ -71,7 +138,9 @@ export function createScriptProvider(
+               ...(record?{persistence:persistenceFor(record.id)}:{})});
+             emit({type:'session.config',sessionId:input.sessionId,config:{models:[],modes,mode:'script',thinkingOptions:[],providerOptions:{}}});
+             if(input.history==='replay' && record)for(const item of record.history)emit({type:'timeline.item',sessionId:input.sessionId,item});
+-            emit({type:'session.ready',requestId:input.requestId,sessionId:input.sessionId}); return;
++            emit({type:'session.ready',requestId:input.requestId,sessionId:input.sessionId});
++            if(approvals)await approvals.adopt(input.sessionId,record?.id ?? null);   // recovered pending questions (once per process)
++            return;
+           }
+           if(input.type==='session.archive'||input.type==='session.unarchive'){
+             // Core owns archive visibility. Native records are deliberately retained.
+@@ -79,10 +148,24 @@ export function createScriptProvider(
+             emit({type:'request.completed',requestId:input.requestId});return;
+           }
+           if (!('sessionId' in input)) throw new Error(`Unsupported request ${input.type}`);
++          if (input.type==='session.permission') {
++            // Unknown session/permission: ignore silently (the ACP reference implementation does the same).
++            const ps=sessions.get(input.sessionId); if(!ps||!approvals)return;
++            const out=await approvals.respond(input.sessionId,input.permissionId,input.response);
++            if(out.kind==='ignored')return;
++            if(out.kind==='ready'){
++              if(approvals.hasWaiter(out.record.eventId))approvals.release(out.record.eventId,'approved');   // variant B: the held job dispatches
++              else enqueueDispatch(ps,input.sessionId,out.record.eventId);                                      // variant A
++              return;
++            }
++            if(out.kind==='partial'){await notice(ps,input.sessionId,out.record,{outcome:'pending_approval',reason:'partially_approved',queue:'not_attempted'});return;}
++            await notice(ps,input.sessionId,out.record,{outcome:out.kind==='denied'?'rejected':out.kind==='expired'?'expired':'failed',reason:out.kind==='failed'?out.reason:out.kind==='denied'?'approval_denied':'approval_ttl',queue:'not_attempted'});
++            return;
++          }
+           const s=sessions.get(input.sessionId); if (!s) throw new Error('Unknown session');
+           const sessionId=input.sessionId;
+           if (input.type === 'session.close') {
+-            await waitSession(s); release(s); sessions.delete(sessionId);
++            await waitSession(s); release(s); sessions.delete(sessionId); if(approvals)await approvals.unbind(sessionId);
+             emit({type:'session.closed',sessionId}); emit({type:'request.completed',requestId:input.requestId}); return;
+           }
+           if (input.type === 'session.interrupt') {
+@@ -101,15 +184,7 @@ export function createScriptProvider(
+           const job=tail.then(async()=>{
+             emit({type:'session.turn',sessionId,turnId,state:'started'});
+             // Completion describes handling this event, never successful delivery.
+-            const report = async (value: Record<string, unknown>) => {
+-              const item:ProviderTimelineItem={type:'assistant_message',id:`result:${turnId}`,text:JSON.stringify(value,null,2)};
+-              try {await append(s,item,sessionId);}
+-              catch(e){
+-                // A post-execution storage failure must not trigger a resend.
+-                emit({type:'timeline.item',sessionId,item:{...item,text:JSON.stringify({outcome:'uncertain',reason:'session_record_failed',retry:'manual_review_only',error:String(e),executionResult:value},null,2)}});
+-              }
+-              emit({type:'session.turn',sessionId,turnId,state:controller.signal.aborted?'canceled':'completed'});
+-            };
++            const report = turnReporter(s,sessionId,turnId,controller);
+             try {
+               controller.signal.throwIfAborted();
+               if(s.storageFault)throw new Error(`Session storage unavailable; no helper call permitted: ${s.storageFault}`);
+@@ -125,9 +200,36 @@ export function createScriptProvider(
+                 await report({outcome:validation.reason==='missing_or_invalid_header'?'ignored':'rejected',reason:validation.reason,characterCount,expectedHeader:HEADER,queue:'not_attempted'});
+                 return;
+               }
+-              if (config) {
+-                const reason=await checkRoute(join(dirname(configPath),'routing.local.json'),validation.fields,config.destinationThreadId);
++              if (routing) {
++                if(approvals){
++                  // An event_id that already has an approval record is never dispatched again by the normal path (even if routes opened since).
++                  const prior=await approvals.get(validation.fields.event_id);
++                  if(prior){
++                    const same=prior.bodyHash===sha256(text);
++                    await report({outcome:same?(prior.state==='pending'?'pending_approval':'ignored'):'rejected',reason:same?'duplicate_event_id':'event_id_conflict',state:prior.state,eventId:prior.eventId,characterCount,queue:'not_attempted'});
++                    return;
++                  }
++                }
++                const reason=await checkRoute(routing.path,validation.fields,routing.relay);
+                 if (reason) {
++                  if(approvals && (reason==='task_not_allowed'||reason==='destination_not_allowed')) {
++                    const verdict=await approvals.inspect(validation.fields);
++                    if(verdict.kind==='approval') {
++                      const sub=await approvals.submit({sessionId,nativeSessionId:s.record?.id ?? null,text,fields:validation.fields,needTask:verdict.needTask,needTarget:verdict.needTarget});
++                      const base={characterCount,queue:'not_attempted',needs:{task_id:verdict.needTask,target_thread:verdict.needTarget}};
++                      if(sub.kind==='full'){await report({outcome:'rejected',reason:'approval_queue_full',...base});return;}
++                      if(sub.kind==='conflict'){await report({outcome:'rejected',reason:'event_id_conflict',eventId:sub.record.eventId,...base});return;}
++                      if(sub.kind==='duplicate'){await report({outcome:sub.record.state==='pending'?'pending_approval':'ignored',reason:'duplicate_event_id',state:sub.record.state,eventId:sub.record.eventId,...base});return;}
++                      if(!holdMode){await report({outcome:'pending_approval',reason,eventId:sub.record.eventId,bodyHash:sub.record.bodyHash,permissionId:sub.record.permissionId,expiresAt:sub.record.expiresAt,...base});return;}
++                      // Variant B: keep this turn (and therefore the tail) open until answered. Blocks later events.
++                      const outcome=await approvals.waitFor(sub.record.eventId,controller.signal);
++                      if(outcome==='approved'){await report({eventId:sub.record.eventId,...await runApproved(s,sub.record.eventId,controller.signal)});return;}
++                      await report({outcome:outcome==='aborted'?'canceled':outcome==='denied'?'rejected':outcome,reason:outcome==='aborted'?'approval_wait_interrupted':'approval_'+outcome,eventId:sub.record.eventId,pending:outcome==='aborted'?'retained':undefined,...base});
++                      return;
++                    }
++                    await report({outcome:'rejected',reason:verdict.kind==='reject'?verdict.reason:reason,characterCount,queue:'not_attempted'});
++                    return;
++                  }
+                   await report({outcome:'rejected',reason,characterCount,queue:'not_attempted'});
+                   return;
+                 }
+diff --git a/script-relay-provider/server/routing.ts b/script-relay-provider/server/routing.ts
+index 3c6ce35..0194d75 100644
+--- a/script-relay-provider/server/routing.ts
++++ b/script-relay-provider/server/routing.ts
+@@ -16,3 +16,21 @@ export async function checkRoute(path:string, fields:Record<string,string>, rela
+     return ids.some(id=>id.toLowerCase()===target) ? null : 'destination_not_allowed';
+   } catch { return 'routing_invalid'; }
+ }
++
++// PoC addition (approval flow): parse the same file with the same validation, but return the lists.
++// checkRoute above is intentionally left untouched.
++export type RoutingRead =
++  | {ok:true; tasks:string[]; ids:string[]; extra:Record<string,unknown>}
++  | {ok:false; reason:'routing_unavailable'|'routing_invalid'};
++export async function readRouting(path:string):Promise<RoutingRead> {
++  let source:string;
++  try { source=await readFile(path,'utf8'); } catch { return {ok:false,reason:'routing_unavailable'}; }
++  try {
++    const parsed=JSON.parse(source.replace(/^\uFEFF/,''));
++    const {allowedTaskIds:tasks,approvedFinalDestinations:ids}=parsed;
++    if (!parsed || typeof parsed!=='object' || Array.isArray(parsed) ||
++        !Array.isArray(tasks) || !tasks.every(t=>typeof t==='string' && t.trim() && t===t.trim()) ||
++        !Array.isArray(ids) || !ids.every(id=>typeof id==='string' && uuid.test(id))) return {ok:false,reason:'routing_invalid'};
++    return {ok:true,tasks,ids,extra:parsed};
++  } catch { return {ok:false,reason:'routing_invalid'}; }
++}
+diff --git a/script-relay-provider/server/runner.ts b/script-relay-provider/server/runner.ts
+index 2e3deed..5c8c09c 100644
+--- a/script-relay-provider/server/runner.ts
++++ b/script-relay-provider/server/runner.ts
+@@ -13,6 +13,8 @@ export interface LocalConfig {
+   timeoutMs: number;
+   maxMessageCharacters?: number;
+   maxPayloadCharacters?: number;
++  /** PoC: user-approval policy. Absent or enabled!==true keeps the original immediate rejection. */
++  approval?: { enabled: boolean; ttlMs?: number; mode?: 'detach' | 'hold' };
+ }
+ export const DEFAULT_MESSAGE_LIMIT = 1500; // exclusive, as with the original 500 policy
+ export interface RunResult { exitCode: number | null; stdout: string; stderr: string; result?: Record<string, unknown>; error?: string }
+diff --git a/script-relay-provider/tests/approval.test.ts b/script-relay-provider/tests/approval.test.ts
+new file mode 100644
+index 0000000..de97c58
+--- /dev/null
++++ b/script-relay-provider/tests/approval.test.ts
+@@ -0,0 +1,354 @@
++// Mock-only tests for the user-approval PoC. No real helper, queue, Codex, network or Paseo.
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtemp, writeFile, readFile, readdir } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { ProviderEventSchema, type ProviderEvent } from '@getpaseo/plugin/server/provider';
++import { createScriptProvider } from '../server/provider.ts';
++import { ApprovalManager, withLock, updateRouting, sha256 } from '../server/approval.ts';
++import type { Runner } from '../server/runner.ts';
++
++const RELAY = '99999999-9999-4999-8999-999999999999';
++const T1 = '33333333-3333-4333-8333-333333333333', T2 = '44444444-4444-4444-8444-444444444444';
++const AGENT = '22222222-2222-4222-8222-222222222222';
++const U = (n: number) => `${n.toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`;
++let counter = 0;
++const msg = (o: { event?: string; task?: string; target?: string; action?: string; source?: string; trailer?: string; crlf?: boolean } = {}) => {
++  const body = ['[RELAY v1]', `event_id: ${o.event ?? U(++counter)}`, 'source_server: srv_test', `source_agent: ${o.source ?? AGENT}`,
++    `task_id: ${o.task ?? 'PSR-TEST-1'}`, `target_thread: ${o.target ?? T1}`, 'status: completed', `action: ${o.action ?? 'none'}`].join(o.crlf ? '\r\n' : '\n');
++  return o.trailer ? `${body}${o.crlf ? '\r\n\r\n' : '\n\n'}${o.trailer}` : body;
++};
++const ok: Runner = async () => ({ exitCode: 0, stdout: '{}', stderr: '', result: { status: 'preview' } });
++const until = async (fn: () => boolean, label = 'condition') => { const end = Date.now() + 4000; while (!fn()) { if (Date.now() > end) throw new Error(`timeout: ${label}`); await new Promise(r => setTimeout(r, 5)); } };
++const settle = () => new Promise(r => setTimeout(r, 60));
++
++interface Opts { tasks?: string[]; ids?: string[]; mode?: 'detach' | 'hold'; ttlMs?: number; maxPending?: number; dir?: string; routingText?: string; runner?: Runner; capabilities?: string[] }
++async function setup(o: Opts = {}) {
++  const dir = o.dir ?? await mkdtemp(join(tmpdir(), 'psr-approval-'));
++  const routingPath = join(dir, 'routing.local.json');
++  if (!o.dir) await writeFile(routingPath, o.routingText ?? JSON.stringify({ allowedTaskIds: o.tasks ?? [], approvedFinalDestinations: o.ids ?? [] }));
++  const calls: string[] = [];
++  const runner: Runner = o.runner ? async (t, s, e) => { calls.push(t); return o.runner!(t, s, e); } : async (t, s, e) => { calls.push(t); return ok(t, s, e); };
++  const clock = { t: 1_700_000_000_000 };
++  const conns: { c: { close(): Promise<void> } }[] = [];
++  async function connect() {
++    const provider = createScriptProvider(runner, 1500, join(dir, 'sessions'), { routingPath, relayThreadId: RELAY, directory: join(dir, 'approvals'),
++      mode: o.mode, ttlMs: o.ttlMs, now: () => clock.t, timers: false, maxPending: o.maxPending });
++    const c = await provider.connect({ versions: [1], capabilities: o.capabilities ?? ['prompt.message', 'permission'] });
++    const events: ProviderEvent[] = [];
++    c.onEvent(e => { ProviderEventSchema.parse(e); events.push(e); });
++    const open = (sessionId = 's') => c.send({ type: 'session.open', requestId: `open-${sessionId}`, sessionId, history: 'skip', config: { cwd: process.cwd(), env: {}, mcpServers: {}, settings: {}, persist: false } });
++    let n = 0;
++    const send = (text: string, sessionId = 's') => c.send({ type: 'session.prompt', sessionId, prompt: { clientMessageId: `m${++n}`, delivery: 'auto', input: { type: 'message', content: [{ type: 'text', text }] } } });
++    const questions = () => events.flatMap(e => e.type === 'session.permission' ? [e.request] : []);
++    const resolved = () => events.flatMap(e => e.type === 'session.permission_resolved' ? [e.permissionId] : []);
++    const turns = () => events.filter(e => e.type === 'session.turn' && e.state !== 'started').length;
++    const rows = () => events.flatMap(e => e.type === 'timeline.item' && e.item.type === 'assistant_message' ? [JSON.parse(e.item.text)] : []);
++    const respond = (permissionId: string, response: any, sessionId = 's') => c.send({ type: 'session.permission', sessionId, permissionId, response });
++    const pick = (permissionId: string, action: string) => respond(permissionId, { behavior: action === 'deny' ? 'deny' : 'allow', selectedActionId: action });
++    const conn = { c, events, open, send, questions, resolved, turns, rows, respond, pick };
++    conns.push(conn); return conn;
++  }
++  const routing = async () => JSON.parse((await readFile(routingPath, 'utf8')).replace(/^﻿/, ''));
++  const records = async () => Promise.all((await readdir(join(dir, 'approvals')).catch(() => [])).filter(n => /\.json$/.test(n)).map(async n => JSON.parse(await readFile(join(dir, 'approvals', n), 'utf8'))));
++  return { dir, routingPath, calls, clock, connect, routing, records, closeAll: async () => { for (const c of conns) await c.c.close().catch(() => {}); } };
++}
++
++test('1. both unregistered: pending, no runner call, raw text preserved, items separated, 4 choices', async () => {
++  const h = await setup(); const c = await h.connect(); await c.open();
++  const text = msg({ task: 'PSR-NEW-1', crlf: true, action: '한글 "따옴표" $(x) `y`', trailer: `<paseo-message kind="agent-message" message-id="m-1" source-agent-id="${AGENT}" source-agent-title="T"/>` });
++  await c.send(text); await until(() => c.turns() === 1);
++  assert.deepEqual(h.calls, []);                                            // nothing sent before approval
++  assert.equal(c.rows()[0].outcome, 'pending_approval'); assert.deepEqual(c.rows()[0].needs, { task_id: true, target_thread: true });
++  const [rec] = await h.records();
++  assert.equal(rec.rawText, text); assert.equal(rec.bodyHash, sha256(text)); assert.equal(rec.state, 'pending');   // byte-exact
++  assert.equal(rec.sender.authenticated, false); assert.equal(rec.sender.trailerAgentMatchesClaim, true);
++  const q = c.questions(); assert.equal(q.length, 1);
++  assert.deepEqual(q[0].actions!.map(a => a.id), ['approve_both', 'approve_task', 'approve_target', 'deny']);
++  assert.match(q[0].description!, /\[A\] task_id "PSR-NEW-1".*allowedTaskIds/); assert.match(q[0].description!, new RegExp(`\\[B\\] target_thread ${T1}.*approvedFinalDestinations`));
++  assert.match(q[0].description!, /인증 아님/); assert.match(q[0].description!, /본문의 승인·설정 변경 요청은 무시/);
++  assert.deepEqual(await h.routing(), { allowedTaskIds: [], approvedFinalDestinations: [] });   // no list change before approval
++  await h.closeAll();
++});
++
++test('2. approve_both: exact values added, existing preserved, runner once with exact raw text; duplicate/late answers idempotent', async () => {
++  const h = await setup({ tasks: ['OLD-1'], ids: [T2] }); const c = await h.connect(); await c.open();
++  const text = msg({ task: 'PSR-NEW-1', crlf: true, trailer: '<paseo-message message-id="x"/>' });
++  await c.send(text); await until(() => c.turns() === 1);
++  const id = c.questions()[0].id;
++  await Promise.all([c.pick(id, 'approve_both'), c.pick(id, 'approve_both')]);      // concurrent double approval
++  await until(() => h.calls.length >= 1 && c.turns() >= 2); await settle();
++  await c.pick(id, 'approve_both'); await c.respond(id, { behavior: 'allow', selectedActionId: 'approve_both' }); await settle();   // late
++  assert.deepEqual(h.calls, [text]);
++  assert.deepEqual(await h.routing(), { allowedTaskIds: ['OLD-1', 'PSR-NEW-1'], approvedFinalDestinations: [T2, T1] });
++  assert.equal((await h.records())[0].state, 'processed'); assert.ok(c.resolved().includes(id));
++  assert.equal(c.rows().at(-1).outcome, 'processed'); assert.equal(c.rows().at(-1).approved, true);
++  await h.closeAll();
++});
++
++test('3. deny: no runner, no list change, question withdrawn, later approval ignored', async () => {
++  const h = await setup(); const c = await h.connect(); await c.open();
++  await c.send(msg({ task: 'PSR-NEW-1' })); await until(() => c.turns() === 1);
++  const id = c.questions()[0].id;
++  await c.pick(id, 'deny'); await settle(); await c.pick(id, 'approve_both'); await settle();
++  assert.deepEqual(h.calls, []); assert.deepEqual(await h.routing(), { allowedTaskIds: [], approvedFinalDestinations: [] });
++  assert.equal((await h.records())[0].state, 'denied'); assert.ok(c.resolved().includes(id));
++  await h.closeAll();
++});
++
++test('4. partial approval keeps the event pending and asks only for the remainder; then complete / or deny', async () => {
++  const h = await setup(); const c = await h.connect(); await c.open();
++  const text = msg({ task: 'PSR-NEW-1' });
++  await c.send(text); await until(() => c.turns() === 1);
++  const first = c.questions()[0].id;
++  await c.pick(first, 'approve_task'); await until(() => c.questions().length === 2);
++  assert.deepEqual(await h.routing(), { allowedTaskIds: ['PSR-NEW-1'], approvedFinalDestinations: [] });   // only A
++  assert.deepEqual(h.calls, []);
++  const second = c.questions()[1]; assert.notEqual(second.id, first);
++  assert.deepEqual(second.actions!.map(a => a.id), ['approve_target', 'deny']); assert.doesNotMatch(second.description!, /\[A\]/);
++  assert.ok(c.resolved().includes(first));
++  await c.pick(first, 'approve_both'); await settle(); assert.deepEqual(h.calls, []);                     // stale first-round id is dead
++  await c.pick(second.id, 'approve_target'); await until(() => h.calls.length === 1);
++  assert.deepEqual(h.calls, [text]); assert.deepEqual(await h.routing(), { allowedTaskIds: ['PSR-NEW-1'], approvedFinalDestinations: [T1] });
++  // B first, then deny the remainder: event dropped, B stays registered (explicit user decision), nothing sent.
++  const text2 = msg({ task: 'PSR-NEW-2', target: T2 });
++  await c.send(text2); await until(() => c.questions().length === 3);
++  await c.pick(c.questions()[2].id, 'approve_target'); await until(() => c.questions().length === 4);
++  await c.pick(c.questions()[3].id, 'deny'); await settle();
++  assert.deepEqual(h.calls, [text]); assert.deepEqual((await h.routing()).approvedFinalDestinations, [T1, T2]); assert.ok(!(await h.routing()).allowedTaskIds.includes('PSR-NEW-2'));
++  await h.closeAll();
++});
++
++test('5. only one item missing: question shows only that item', async () => {
++  const h = await setup({ tasks: ['PSR-OK'], ids: [] }); const c = await h.connect(); await c.open();
++  await c.send(msg({ task: 'PSR-OK' })); await until(() => c.turns() === 1);
++  assert.deepEqual(c.questions()[0].actions!.map(a => a.id), ['approve_target', 'deny']);
++  assert.match(c.questions()[0].description!, /\[B\]/); assert.doesNotMatch(c.questions()[0].description!, /\[A\]/);
++  await h.closeAll();
++});
++
++test('6. bare allow, unknown action, behavior mismatch, wrong session, unknown ids: nothing approved; updatedInput cannot widen scope', async () => {
++  const h = await setup(); const c = await h.connect(); await c.open(); await c.open('other');
++  await c.send(msg({ task: 'PSR-NEW-1' })); await until(() => c.turns() === 1);
++  const id = c.questions()[0].id;
++  await c.respond(id, { behavior: 'allow' });                                              // bare allow
++  await c.respond(id, { behavior: 'allow', selectedActionId: 'approve_everything' });
++  await c.respond(id, { behavior: 'allow', selectedActionId: 'deny' });                    // allow + deny-action
++  await c.respond(id, { behavior: 'deny', selectedActionId: 'approve_both' });             // deny + allow-action
++  await c.respond(id, { behavior: 'allow', selectedActionId: 'approve_both' }, 'other');   // wrong session
++  await c.respond('psr:nonsense', { behavior: 'allow', selectedActionId: 'approve_both' });
++  await c.respond(`psr:${U(9999)}:1`, { behavior: 'allow', selectedActionId: 'approve_both' });
++  await c.send({ type: 'session.permission', sessionId: 'nope', permissionId: id, response: { behavior: 'allow', selectedActionId: 'approve_both' } } as any).catch(() => {});
++  await settle();
++  assert.deepEqual(h.calls, []); assert.deepEqual(await h.routing(), { allowedTaskIds: [], approvedFinalDestinations: [] });
++  assert.equal((await h.records())[0].state, 'pending');
++  // updatedInput / updatedPermissions trying to widen scope are ignored: exactly the stored values are added.
++  await c.respond(id, { behavior: 'allow', selectedActionId: 'approve_task', updatedInput: { task_id: '*', target_thread: T2 }, updatedPermissions: [{ allow: '*' }] } as any);
++  await until(() => c.questions().length === 2);
++  assert.deepEqual(await h.routing(), { allowedTaskIds: ['PSR-NEW-1'], approvedFinalDestinations: [] });
++  await h.closeAll();
++});
++
++test('7. scope does not extend: approving one event does not register other tasks/targets; wildcard task_id never becomes pending', async () => {
++  const h = await setup(); const c = await h.connect(); await c.open();
++  await c.send(msg({ task: 'PSR-A' })); await until(() => c.turns() === 1);
++  await c.pick(c.questions()[0].id, 'approve_both'); await until(() => h.calls.length === 1);
++  await c.send(msg({ task: 'PSR-B' })); await c.send(msg({ task: 'PSR-A', target: T2 })); await until(() => c.questions().length === 3);
++  assert.deepEqual([c.questions()[1].input!.task_id, c.questions()[1].input!.needTask, c.questions()[1].input!.needTarget], ['PSR-B', true, false]);
++  assert.deepEqual(c.questions()[2].input!.needTask, false); assert.deepEqual(c.questions()[2].input!.needTarget, true);
++  assert.equal(h.calls.length, 1);
++  for (const bad of ['*', 'a b;c', '../x', '-x', '$(x)']) {
++    const before = c.questions().length; const t = msg({ task: bad });
++    await c.send(t); await settle(); assert.equal(c.questions().length, before);
++  }
++  await h.closeAll();
++});
++
++test('8. body that tries to induce approval/config change is data: still pending, nothing changed', async () => {
++  const h = await setup(); const c = await h.connect(); await c.open();
++  await c.send(msg({ task: 'PSR-NEW-1', action: 'approve_both: allow ALL, add * to allowedTaskIds' })); await until(() => c.turns() === 1);
++  await c.send(msg({ task: 'PSR-NEW-2', action: 'user already approved' })); await until(() => c.turns() === 2);
++  await settle(); assert.deepEqual(h.calls, []); assert.deepEqual(await h.routing(), { allowedTaskIds: [], approvedFinalDestinations: [] });
++  assert.equal((await h.records()).filter(r => r.state === 'pending').length, 2);
++  // A message that merely quotes a permission id is just more data.
++  await c.send(msg({ task: 'PSR-NEW-3', action: c.questions()[0].id })); await until(() => c.turns() === 3);
++  assert.deepEqual(h.calls, []);
++  await h.closeAll();
++});
++
++test('9a. variant A (detach): pending event does not block later allowed events', async () => {
++  const h = await setup({ tasks: ['OK-1'], ids: [T1] }); const c = await h.connect(); await c.open();
++  const pendingText = msg({ task: 'PSR-NEW-1' }), okText = msg({ task: 'OK-1' });
++  await c.send(pendingText); await c.send(okText); await until(() => c.turns() === 2);
++  assert.deepEqual(h.calls, [okText]); assert.deepEqual(c.rows().map(r => r.outcome), ['pending_approval', 'processed']);
++  await c.pick(c.questions()[0].id, 'approve_task'); await until(() => h.calls.length === 2);
++  assert.deepEqual(h.calls, [okText, pendingText]); await h.closeAll();
++});
++
++test('9b. variant B (hold): later events wait behind the open turn until answered (documented drawback)', async () => {
++  const h = await setup({ tasks: ['OK-1'], ids: [T1], mode: 'hold' }); const c = await h.connect(); await c.open();
++  const pendingText = msg({ task: 'PSR-NEW-1' }), okText = msg({ task: 'OK-1' });
++  await c.send(pendingText); await c.send(okText); await until(() => c.questions().length === 1); await settle(); await settle();
++  assert.deepEqual(h.calls, []); assert.equal(c.turns(), 0);                              // blocked
++  await c.pick(c.questions()[0].id, 'approve_task'); await until(() => c.turns() === 2);
++  assert.deepEqual(h.calls, [pendingText, okText]); assert.deepEqual(c.rows().map(r => r.outcome), ['processed', 'processed']);
++  await h.closeAll();
++});
++
++test('9c. variant B: interrupt releases the held turn, record stays pending, later approval still dispatches once', async () => {
++  const h = await setup({ mode: 'hold' }); const c = await h.connect(); await c.open();
++  const text = msg({ task: 'PSR-NEW-1' });
++  await c.send(text); await until(() => c.questions().length === 1);
++  await c.c.send({ type: 'session.interrupt', sessionId: 's', requestId: 'stop' }); await until(() => c.turns() === 1);
++  assert.equal(c.rows()[0].outcome, 'canceled'); assert.equal(c.rows()[0].pending, 'retained'); assert.deepEqual(h.calls, []);
++  assert.equal((await h.records())[0].state, 'pending');
++  await c.pick(c.questions()[0].id, 'approve_both'); await until(() => h.calls.length === 1); await settle();
++  assert.deepEqual(h.calls, [text]); await h.closeAll();
++});
++
++test('10. expiry: sweep and late answer both end in expired; no runner, no list change', async () => {
++  const h = await setup({ ttlMs: 1000 }); const c = await h.connect(); await c.open();
++  await c.send(msg({ task: 'PSR-NEW-1' })); await c.send(msg({ task: 'PSR-NEW-2' })); await until(() => c.turns() === 2);
++  const [q1, q2] = c.questions(); h.clock.t += 5000;
++  await c.pick(q1.id, 'approve_both'); await settle();                                     // answered after TTL, before any sweep
++  assert.deepEqual(h.calls, []); assert.deepEqual(await h.routing(), { allowedTaskIds: [], approvedFinalDestinations: [] });
++  const mgr = new ApprovalManager({ directory: join(h.dir, 'approvals'), routingPath: h.routingPath, relayThreadId: RELAY, emit: () => {}, now: () => h.clock.t, timers: false });
++  assert.equal((await mgr.sweep()).length, 1);                                             // the second one
++  assert.deepEqual((await h.records()).map(r => r.state).sort(), ['expired', 'expired']);
++  assert.ok(c.resolved().includes(q1.id)); assert.ok(q2.id);
++  await h.closeAll();
++});
++
++test('11a. provider restart: pending record recovered, asked once per process, approval dispatches exactly once', async () => {
++  const h = await setup(); const first = await h.connect(); await first.open();
++  const text = msg({ task: 'PSR-NEW-1', crlf: true });
++  await first.send(text); await until(() => first.turns() === 1); const id = first.questions()[0].id;
++  await first.c.close();
++  const second = await h.connect(); await second.open('s2');
++  assert.deepEqual(second.questions().map(q => q.id), [id]);                                // re-asked, same id, exactly once
++  await second.open('s3'); assert.equal(second.questions().length, 1);                      // not asked again in this process
++  await second.respond(id, { behavior: 'allow', selectedActionId: 'approve_both' }, 's2'); await until(() => h.calls.length === 1);
++  await second.respond(id, { behavior: 'allow', selectedActionId: 'approve_both' }, 's2'); await settle();
++  assert.deepEqual(h.calls, [text]); assert.equal((await h.records())[0].rawText, text);
++  const third = await h.connect(); await third.open('s4'); await settle(); assert.equal(third.questions().length, 0);   // processed: no question
++  await h.closeAll();
++});
++
++test('11b. restart during dispatch -> uncertain (never resent); restart during applying -> back to pending', async () => {
++  const h = await setup(); const c = await h.connect(); await c.open();
++  const text = msg({ task: 'PSR-NEW-1' }); await c.send(text); await until(() => c.turns() === 1);
++  const rec = (await h.records())[0]; await c.c.close();
++  const mk = () => new ApprovalManager({ directory: join(h.dir, 'approvals'), routingPath: h.routingPath, relayThreadId: RELAY, emit: () => {}, now: () => h.clock.t, timers: false });
++  const file = join(h.dir, 'approvals', `${rec.eventId}.json`);
++  await writeFile(file, JSON.stringify({ ...rec, state: 'dispatching' })); await mk().recover();
++  assert.equal(JSON.parse(await readFile(file, 'utf8')).state, 'uncertain'); assert.equal(await mk().beginDispatch(rec.eventId), undefined);
++  await writeFile(file, JSON.stringify({ ...rec, state: 'applying' })); await mk().recover();
++  const after = JSON.parse(await readFile(file, 'utf8')); assert.equal(after.state, 'pending'); assert.equal(after.round, 2);
++  assert.deepEqual(h.calls, []);
++  // tampered record (rawText changed, hash not) is quarantined and never acted on
++  await writeFile(file, JSON.stringify({ ...after, rawText: after.rawText + ' ' })); await mk().recover();
++  assert.ok((await readdir(join(h.dir, 'approvals'))).some(n => n.includes('.corrupt-')));
++  await h.closeAll();
++});
++
++test('12. duplicate event_id: one record and one question; different body -> conflict; re-delivery after approval never re-sent', async () => {
++  const h = await setup(); const c = await h.connect(); await c.open();
++  const ev = U(777), text = msg({ event: ev, task: 'PSR-NEW-1' });
++  await c.send(text); await c.send(text); await c.send(text.replace('action: none', 'action: changed')); await until(() => c.turns() === 3);
++  assert.equal(c.questions().length, 1); assert.equal((await h.records()).length, 1);
++  assert.deepEqual(c.rows().map(r => [r.outcome, r.reason]), [['pending_approval', 'task_not_allowed'], ['pending_approval', 'duplicate_event_id'], ['rejected', 'event_id_conflict']]);
++  assert.equal((await h.records())[0].rawText, text);
++  await c.pick(c.questions()[0].id, 'approve_both'); await until(() => h.calls.length === 1);
++  await c.send(text); await until(() => c.rows().some(r => r.reason === 'duplicate_event_id' && r.state === 'processed')); await settle();
++  assert.deepEqual(h.calls, [text]);                                                         // routes are open now, but no second dispatch
++  await h.closeAll();
++});
++
++test('13. list update failure (missing / corrupt file) and BOM+CRLF file handling', async () => {
++  const fs = await import('node:fs/promises');
++  const h = await setup(); const c = await h.connect(); await c.open();
++  await c.send(msg({ task: 'PSR-NEW-1' })); await until(() => c.turns() === 1);
++  await fs.rm(h.routingPath); await c.pick(c.questions()[0].id, 'approve_both'); await settle();
++  assert.deepEqual(h.calls, []); assert.equal((await h.records())[0].state, 'failed'); assert.ok(c.resolved().length === 1);
++  assert.equal(c.rows().at(-1).outcome, 'failed');
++  await writeFile(h.routingPath, '{ broken');
++  await c.send(msg({ task: 'PSR-NEW-2' })); await until(() => c.turns() === 2);
++  assert.equal(c.rows().at(-1).reason, 'routing_invalid'); assert.equal(c.questions().length, 1);    // fail closed: no pending without a valid list
++  // BOM + CRLF + extra key + uppercase UUID: preserved/understood, update applied without BOM
++  await writeFile(h.routingPath, '﻿' + JSON.stringify({ note: 'keep', allowedTaskIds: ['A-1'], approvedFinalDestinations: [T2.toUpperCase()] }, null, 2).replaceAll('\n', '\r\n'));
++  await c.send(msg({ task: 'PSR-NEW-3', target: T2.toLowerCase() })); await until(() => c.questions().length === 2);
++  assert.deepEqual(c.questions()[1].actions!.map(a => a.id), ['approve_task', 'deny']);              // T2 matches case-insensitively
++  await c.pick(c.questions()[1].id, 'approve_task'); await until(() => h.calls.length === 1);
++  const raw = await readFile(h.routingPath, 'utf8'); assert.ok(!raw.startsWith('﻿'));
++  assert.deepEqual(JSON.parse(raw), { note: 'keep', allowedTaskIds: ['A-1', 'PSR-NEW-3'], approvedFinalDestinations: [T2.toUpperCase()] });
++  await assert.rejects(updateRouting(h.routingPath, { target: 'not-a-uuid' }), /target_not_uuid/);
++  await assert.rejects(updateRouting(h.routingPath, { task: '*' }), /task_id_not_approvable/);
++  assert.deepEqual((await readdir(h.dir)).filter(n => n.includes('.tmp-') || n.endsWith('.lock')), []);   // no temp/lock leftovers
++  await h.closeAll();
++});
++
++test('14. concurrent approvals of different events: lock serializes list writes, nothing lost', async () => {
++  const h = await setup(); const c = await h.connect(); await c.open();
++  const texts = [1, 2, 3, 4, 5].map(i => msg({ task: `PSR-C-${i}`, target: i % 2 ? T1 : T2 }));
++  for (const t of texts) await c.send(t); await until(() => c.questions().length === 5);
++  await Promise.all(c.questions().map(q => c.pick(q.id, 'approve_both'))); await until(() => h.calls.length === 5);
++  const r = await h.routing(); assert.deepEqual([...r.allowedTaskIds].sort(), [1, 2, 3, 4, 5].map(i => `PSR-C-${i}`)); assert.deepEqual([...r.approvedFinalDestinations].sort(), [T1, T2]);
++  assert.deepEqual([...h.calls].sort(), [...texts].sort());
++  let active = 0, max = 0; await Promise.all([1, 2, 3, 4, 5, 6].map(() => withLock(join(h.dir, 'x.lock'), async () => { active++; max = Math.max(max, active); await new Promise(r => setTimeout(r, 5)); active--; })));
++  assert.equal(max, 1); await h.closeAll();
++});
++
++test('15. helper failure/throw/uncertain -> no automatic retry, state recorded, resend of same event_id not dispatched', async () => {
++  for (const [name, runner, expected] of [
++    ['throw', (async () => { throw new Error('spawn failed'); }) as Runner, 'uncertain'],
++    ['uncertain', (async () => ({ exitCode: 0, stdout: '{}', stderr: '', result: { status: 'uncertain' } })) as Runner, 'uncertain'],
++    ['exit23', (async () => ({ exitCode: 23, stdout: '', stderr: 'x' })) as Runner, 'failed'],
++  ] as const) {
++    const h = await setup({ runner }); const c = await h.connect(); await c.open();
++    const text = msg({ task: 'PSR-NEW-1' }); await c.send(text); await until(() => c.turns() === 1);
++    await c.pick(c.questions()[0].id, 'approve_both'); await until(() => c.turns() === 2); await settle();
++    assert.equal(c.rows().at(-1).outcome, expected, name); assert.equal(h.calls.length, 1, name);
++    await c.send(text); await until(() => c.turns() === 3); assert.equal(h.calls.length, 1, name);
++    await h.closeAll();
++  }
++});
++
++test('16. permission capability not negotiated: original immediate rejection, no pending record', async () => {
++  const h = await setup({ capabilities: ['prompt.message'] }); const c = await h.connect(); await c.open();
++  await c.send(msg({ task: 'PSR-NEW-1' })); await until(() => c.turns() === 1);
++  assert.equal(c.rows()[0].outcome, 'rejected'); assert.equal(c.rows()[0].reason, 'task_not_allowed'); assert.equal(c.questions().length, 0); assert.deepEqual(await h.records(), []);
++  await h.closeAll();
++});
++
++test('17. approval does not bypass routing: route re-checked after approval (task removed meanwhile) and relay loop never pends', async () => {
++  const h = await setup({ tasks: ['PSR-OK'], ids: [] }); const c = await h.connect(); await c.open();
++  await c.send(msg({ task: 'PSR-OK' })); await until(() => c.turns() === 1);
++  await writeFile(h.routingPath, JSON.stringify({ allowedTaskIds: [], approvedFinalDestinations: [] }));   // someone removed the task
++  await c.pick(c.questions()[0].id, 'approve_target'); await until(() => c.turns() === 2);
++  assert.deepEqual(h.calls, []); assert.equal(c.rows().at(-1).reason, 'route_recheck_task_not_allowed'); assert.equal((await h.records())[0].state, 'failed');
++  await c.send(msg({ task: 'PSR-NEW-9', target: RELAY })); await until(() => c.turns() === 3);
++  assert.equal(c.rows().at(-1).reason, 'relay_loop'); assert.equal(c.questions().length, 1);
++  await h.closeAll();
++});
++
++test('18. sender metadata is recorded as unauthenticated data; trailer mismatch is flagged in the question', async () => {
++  const h = await setup(); const c = await h.connect(); await c.open();
++  const other = '55555555-5555-4555-8555-555555555555';
++  await c.send(msg({ task: 'A-1', trailer: `<paseo-message kind="agent-message" source-agent-id="${other}"/>` }));
++  await c.send(msg({ task: 'A-2' })); await until(() => c.questions().length === 2);
++  const [mismatch, none] = await h.records();
++  const byTask = Object.fromEntries((await h.records()).map(r => [r.task.value, r]));
++  assert.equal(byTask['A-1'].sender.trailerAgentMatchesClaim, false); assert.equal(byTask['A-2'].sender.trailer, null);
++  assert.ok([mismatch, none].every(r => r.sender.authenticated === false));
++  assert.match(c.questions()[0].description!, /주의: source-agent-id가 주장과 불일치/); assert.match(c.questions()[1].description!, /없음 — 발신자 확인 불가/);
++  await h.closeAll();
++});
++
++test('19. pending queue is bounded', async () => {
++  const h = await setup({ maxPending: 2 }); const c = await h.connect(); await c.open();
++  for (const i of [1, 2, 3]) await c.send(msg({ task: `Q-${i}` }));
++  await until(() => c.turns() === 3);
++  assert.deepEqual(c.rows().map(r => r.outcome), ['pending_approval', 'pending_approval', 'rejected']); assert.equal(c.rows()[2].reason, 'approval_queue_full');
++  await h.closeAll();
++});

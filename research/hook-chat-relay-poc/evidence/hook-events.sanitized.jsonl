@@ -1,0 +1,1 @@
+{"observed_at": "2026-12-19T16:16:20.0098556Z", "hook_event_name": "UserPromptSubmit", "session_id": "<SESSION_ID>", "turn_id": "<TURN_ID>", "cwd": "<POC_DIR>", "prompt": "<synthetic prompt removed>", "folder_guard": true, "script_exit": 0}

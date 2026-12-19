@@ -1,0 +1,6 @@
+[hooks]
+
+[[hooks.UserPromptSubmit]]
+hooks = [
+  { type = "command", command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$env:CODEX_HOME\\hook.ps1\"" }
+]

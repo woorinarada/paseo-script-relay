@@ -1,0 +1,142 @@
+# host: <test-host> node v26.15.0 date 2026-12-20T01:37:55+09:00
+
+$ npx tsc --noEmit
+exit=0
+
+$ node --test --experimental-strip-types tests/approval.test.ts   (run 1)
+✔ 1. both unregistered: pending, no runner call, raw text preserved, items separated, 4 choices (18.7566ms)
+✔ 2. approve_both: exact values added, existing preserved, runner once with exact raw text; duplicate/late answers idempotent (167.6806ms)
+✔ 3. deny: no runner, no list change, question withdrawn, later approval ignored (142.6211ms)
+✔ 4. partial approval keeps the event pending and asks only for the remainder; then complete / or deny (206.4145ms)
+✔ 5. only one item missing: question shows only that item (14.2398ms)
+✔ 6. bare allow, unknown action, behavior mismatch, wrong session, unknown ids: nothing approved; updatedInput cannot widen scope (101.4551ms)
+✔ 7. scope does not extend: approving one event does not register other tasks/targets; wildcard task_id never becomes pending (371.1003ms)
+✔ 8. body that tries to induce approval/config change is data: still pending, nothing changed (110.7476ms)
+✔ 9a. variant A (detach): pending event does not block later allowed events (31.8472ms)
+✔ 9b. variant B (hold): later events wait behind the open turn until answered (documented drawback) (156.3461ms)
+✔ 9c. variant B: interrupt releases the held turn, record stays pending, later approval still dispatches once (95.4987ms)
+✔ 10. expiry: sweep and late answer both end in expired; no runner, no list change (83.9266ms)
+✔ 11a. provider restart: pending record recovered, asked once per process, approval dispatches exactly once (187.4492ms)
+✔ 11b. restart during dispatch -> uncertain (never resent); restart during applying -> back to pending (27.5591ms)
+✔ 12. duplicate event_id: one record and one question; different body -> conflict; re-delivery after approval never re-sent (116.2633ms)
+✔ 13. list update failure (missing / corrupt file) and BOM+CRLF file handling (145.1243ms)
+✔ 14. concurrent approvals of different events: lock serializes list writes, nothing lost (173.6642ms)
+✔ 15. helper failure/throw/uncertain -> no automatic retry, state recorded, resend of same event_id not dispatched (339.8582ms)
+✔ 16. permission capability not negotiated: original immediate rejection, no pending record (16.1874ms)
+✔ 17. approval does not bypass routing: route re-checked after approval (task removed meanwhile) and relay loop never pends (47.6895ms)
+✔ 18. sender metadata is recorded as unauthenticated data; trailer mismatch is flagged in the question (16.6387ms)
+✔ 19. pending queue is bounded (14.1377ms)
+ℹ tests 22
+ℹ suites 0
+ℹ pass 22
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2716.22
+
+$ node --test --experimental-strip-types tests/approval.test.ts   (run 2)
+✔ 1. both unregistered: pending, no runner call, raw text preserved, items separated, 4 choices (19.1942ms)
+✔ 2. approve_both: exact values added, existing preserved, runner once with exact raw text; duplicate/late answers idempotent (158.3526ms)
+✔ 3. deny: no runner, no list change, question withdrawn, later approval ignored (142.6809ms)
+✔ 4. partial approval keeps the event pending and asks only for the remainder; then complete / or deny (204.9171ms)
+✔ 5. only one item missing: question shows only that item (14.8204ms)
+✔ 6. bare allow, unknown action, behavior mismatch, wrong session, unknown ids: nothing approved; updatedInput cannot widen scope (103.5474ms)
+✔ 7. scope does not extend: approving one event does not register other tasks/targets; wildcard task_id never becomes pending (359.398ms)
+✔ 8. body that tries to induce approval/config change is data: still pending, nothing changed (111.3831ms)
+✔ 9a. variant A (detach): pending event does not block later allowed events (31.6002ms)
+✔ 9b. variant B (hold): later events wait behind the open turn until answered (documented drawback) (158.2252ms)
+✔ 9c. variant B: interrupt releases the held turn, record stays pending, later approval still dispatches once (95.5484ms)
+✔ 10. expiry: sweep and late answer both end in expired; no runner, no list change (84.7272ms)
+✔ 11a. provider restart: pending record recovered, asked once per process, approval dispatches exactly once (185.8209ms)
+✔ 11b. restart during dispatch -> uncertain (never resent); restart during applying -> back to pending (28.3049ms)
+✔ 12. duplicate event_id: one record and one question; different body -> conflict; re-delivery after approval never re-sent (115.1898ms)
+✔ 13. list update failure (missing / corrupt file) and BOM+CRLF file handling (144.1691ms)
+✔ 14. concurrent approvals of different events: lock serializes list writes, nothing lost (173.0523ms)
+✔ 15. helper failure/throw/uncertain -> no automatic retry, state recorded, resend of same event_id not dispatched (333.4683ms)
+✔ 16. permission capability not negotiated: original immediate rejection, no pending record (16.4213ms)
+✔ 17. approval does not bypass routing: route re-checked after approval (task removed meanwhile) and relay loop never pends (47.73ms)
+✔ 18. sender metadata is recorded as unauthenticated data; trailer mismatch is flagged in the question (17.3475ms)
+✔ 19. pending queue is bounded (30.085ms)
+ℹ tests 22
+ℹ suites 0
+ℹ pass 22
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2702.2993
+
+$ node --test --experimental-strip-types tests/approval.test.ts   (run 3)
+✔ 1. both unregistered: pending, no runner call, raw text preserved, items separated, 4 choices (19.7672ms)
+✔ 2. approve_both: exact values added, existing preserved, runner once with exact raw text; duplicate/late answers idempotent (163.1562ms)
+✔ 3. deny: no runner, no list change, question withdrawn, later approval ignored (141.7628ms)
+✔ 4. partial approval keeps the event pending and asks only for the remainder; then complete / or deny (207.0989ms)
+✔ 5. only one item missing: question shows only that item (14.4808ms)
+✔ 6. bare allow, unknown action, behavior mismatch, wrong session, unknown ids: nothing approved; updatedInput cannot widen scope (104.5958ms)
+✔ 7. scope does not extend: approving one event does not register other tasks/targets; wildcard task_id never becomes pending (367.2106ms)
+✔ 8. body that tries to induce approval/config change is data: still pending, nothing changed (109.3611ms)
+✔ 9a. variant A (detach): pending event does not block later allowed events (31.9279ms)
+✔ 9b. variant B (hold): later events wait behind the open turn until answered (documented drawback) (171.5171ms)
+✔ 9c. variant B: interrupt releases the held turn, record stays pending, later approval still dispatches once (95.3123ms)
+✔ 10. expiry: sweep and late answer both end in expired; no runner, no list change (84.2514ms)
+✔ 11a. provider restart: pending record recovered, asked once per process, approval dispatches exactly once (184.9234ms)
+✔ 11b. restart during dispatch -> uncertain (never resent); restart during applying -> back to pending (27.3346ms)
+✔ 12. duplicate event_id: one record and one question; different body -> conflict; re-delivery after approval never re-sent (98.9523ms)
+✔ 13. list update failure (missing / corrupt file) and BOM+CRLF file handling (141.6709ms)
+✔ 14. concurrent approvals of different events: lock serializes list writes, nothing lost (156.6478ms)
+✔ 15. helper failure/throw/uncertain -> no automatic retry, state recorded, resend of same event_id not dispatched (329.5206ms)
+✔ 16. permission capability not negotiated: original immediate rejection, no pending record (15.3491ms)
+✔ 17. approval does not bypass routing: route re-checked after approval (task removed meanwhile) and relay loop never pends (47.5261ms)
+✔ 18. sender metadata is recorded as unauthenticated data; trailer mismatch is flagged in the question (9.5403ms)
+✔ 19. pending queue is bounded (21.39ms)
+ℹ tests 22
+ℹ suites 0
+ℹ pass 22
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2681.9676
+
+$ node --test --experimental-strip-types tests/provider.test.ts   (regression, existing file)
+✔ v1 fields, duplicates, UUID, status, Unicode and exclusive body boundary (0.9042ms)
+✔ metadata does not consume body budget but is never stripped from original (0.0677ms)
+✔ SDK outcomes, exact original, wire boundary and subsequent processing (18.7116ms)
+✔ reported 260-character synthetic v1 notification is processed with its exact original (31.1646ms)
+✔ SDK events, raw text, serialization, no models, failures and cancellation (80.1384ms)
+✖ real PowerShell Preview preserves exact input; helper Simulate deduplicates by event body (14.9598ms)
+✔ attachments rejected without execution; Send requires allowSend (2.9738ms)
+✔ helper nonzero, uncertain output, thrown failure and independent messages never poison session (12.3225ms)
+✔ protocol example is a valid v1 notification (0.7915ms)
+✖ configured limits and targets stay fixed until a new provider/runner is created (3.9225ms)
+✔ custom length limit is enforced; default 1500 accepts a 981-character wire message (26.5624ms)
+✔ persistent session closes, survives a new provider registration and replays without resending (31.9914ms)
+✔ missing, malformed and simultaneously reopened native sessions are rejected safely (1.8069ms)
+✔ live routes fail closed, match exact IDs and recover without reload (4.3442ms)
+ℹ tests 14
+ℹ suites 0
+ℹ pass 12
+ℹ fail 2
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 352.9069
+
+✖ failing tests:
+
+test at tests\provider.test.ts:105:1
+✖ real PowerShell Preview preserves exact input; helper Simulate deduplicates by event body (14.9598ms)
+  TypeError [ERR_INVALID_ARG_TYPE]: The "message" argument must be one of type string or function. Received undefined
+    code: 'ERR_INVALID_ARG_TYPE'
+  }
+
+test at tests\provider.test.ts:179:1
+✖ configured limits and targets stay fixed until a new provider/runner is created (3.9225ms)
+  Error: spawn C:\Program Files\PowerShell\7\pwsh.exe ENOENT
+    errno: -4058,
+    code: 'ENOENT',
+    syscall: 'spawn C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+    path: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+    spawnargs: [ '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', 'WwBDAG8AbgBzAG8AbABlAF0AOgA6AE8AdQB0AHAAdQB0AEUAbgBjAG8AZABpAG4AZwAgAD0AIABbAFQAZQB4AHQALgBVAFQARgA4AEUAbgBjAG8AZABpAG4AZwBdADoAOgBuAGUAdwAoACQAZgBhAGwAcwBlACkAOwAgACQATwB1AHQAcAB1AHQARQBuAGMAbwBkAGkAbgBnACAAPQAgAFsAQwB
+  }
